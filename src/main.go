@@ -101,9 +101,11 @@ func main() {
 	}
 
 	// Initialize managers
+	log.Printf("Initializing BIRD connection pool using control socket %s", cfg.Bird.ControlSocket)
 	if err := initBirdConnectionPool(); err != nil {
 		log.Fatalf("Failed to initialize bird connection pool: %v\n", err)
 	}
+	log.Printf("BIRD connection pool initialized")
 	defer birdPool.Close() // Ensure bird pool is closed on exit
 
 	// Set up HTTP server with router and middleware

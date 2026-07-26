@@ -20,7 +20,10 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 )
+
+const birdControlTimeout = 5 * time.Second
 
 // BirdConn represents a connection to the BIRD routing daemon
 type BirdConn struct {
@@ -29,9 +32,9 @@ type BirdConn struct {
 
 // Read reads output from the BIRD socket, removes preceding status numbers,
 // and writes the result to the output buffer.
-func (b *BirdConn) Read(outputBuffer io.Writer) {
+func (b *BirdConn) Read(outputBuffer io.Writer) error {
 	if b == nil || b.conn == nil {
-		return
+		return nil
 	}
 
 	const (
@@ -43,8 +46,7 @@ func (b *BirdConn) Read(outputBuffer io.Writer) {
 	for {
 		line, err := reader.ReadBytes(NewlineChar)
 		if err != nil {
-			// EOF or error
-			break
+			return fmt.Errorf("failed to read bird control socket: %w", err)
 		}
 
 		lineLen := len(line)
@@ -57,7 +59,7 @@ func (b *BirdConn) Read(outputBuffer io.Writer) {
 			}
 			// Status indicates no more lines could be read
 			if line[0] == byte('0') || line[0] == byte('8') || line[0] == byte('9') {
-				break
+				return nil
 			}
 		} else if outputBuffer != nil {
 			// Removes starting space and output
@@ -94,12 +96,22 @@ func (b *BirdConn) Close() error {
 
 // Restrict sends the "restrict" command to the BIRD socket and checks for confirmation.
 func (b *BirdConn) Restrict() (bool, error) {
+	if b == nil || b.conn == nil {
+		return false, fmt.Errorf("bird connection is nil")
+	}
+	if err := b.conn.SetDeadline(time.Now().Add(birdControlTimeout)); err != nil {
+		return false, fmt.Errorf("failed to set bird control socket deadline: %w", err)
+	}
+	defer b.conn.SetDeadline(time.Time{})
+
 	if err := b.Write("restrict"); err != nil {
 		return false, fmt.Errorf("failed to send restrict command: %w", err)
 	}
 
 	var reply bytes.Buffer
-	b.Read(&reply)
+	if err := b.Read(&reply); err != nil {
+		return false, err
+	}
 
 	return strings.Contains(reply.String(), "Access restricted"), nil
 }
@@ -111,7 +123,7 @@ func isNumeric(b byte) bool {
 
 // Open establishes a connection to the BIRD socket and removes banner/startup messages.
 func NewBirdConnection(unixPath string) (*BirdConn, error) {
-	conn, err := net.Dial("unix", unixPath)
+	conn, err := net.DialTimeout("unix", unixPath, birdControlTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to bird socket: %w", err)
 	}
@@ -119,7 +131,18 @@ func NewBirdConnection(unixPath string) (*BirdConn, error) {
 	birdConn := &BirdConn{conn: conn}
 
 	// Remove banner/startup messages by reading the first line
-	birdConn.Read(nil)
+	if err := conn.SetDeadline(time.Now().Add(birdControlTimeout)); err != nil {
+		birdConn.Close()
+		return nil, fmt.Errorf("failed to set bird control socket deadline: %w", err)
+	}
+	if err := birdConn.Read(nil); err != nil {
+		birdConn.Close()
+		return nil, fmt.Errorf("failed to read bird startup banner: %w", err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		birdConn.Close()
+		return nil, fmt.Errorf("failed to clear bird control socket deadline: %w", err)
+	}
 
 	return birdConn, nil
 }
