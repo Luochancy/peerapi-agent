@@ -90,6 +90,11 @@ type greConfig struct {
 	DN42InterfaceSecurityCommunity int    `toml:"dn42InterfaceSecurityCommunity"`
 }
 
+type directConfig struct {
+	DN42BandwidthCommunity         int `toml:"dn42BandwidthCommunity"`
+	DN42InterfaceSecurityCommunity int `toml:"dn42InterfaceSecurityCommunity"`
+}
+
 type loggerConfig struct {
 	File           string `toml:"file"`
 	MaxSize        int    `toml:"maxSize"`
@@ -152,6 +157,7 @@ type config struct {
 	Metric    metricConfig        `toml:"metric"`
 	WireGuard wireGuardConfig     `toml:"wireguard"`
 	GRE       greConfig           `toml:"gre"`
+	Direct    directConfig        `toml:"direct"`
 	Logger    loggerConfig        `toml:"logger"`
 	PeerProbe peerProbeConfig     `toml:"peerProbe"`
 }
@@ -368,6 +374,10 @@ localEndpointDesc4 = ""
 localEndpointDesc6 = ""
 dn42BandwidthCommunity = 24
 dn42InterfaceSecurityCommunity = 31
+
+[direct]
+dn42BandwidthCommunity = 24
+dn42InterfaceSecurityCommunity = 34
 
 [peerProbe]
 enabled = true

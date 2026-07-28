@@ -112,6 +112,8 @@ func configureInterface(session *BgpSession) error {
 		return configureWireguardInterface(ctx, session)
 	case "gre", "ip6gre":
 		return configureGreInterface(ctx, session)
+	case "direct":
+		return configureDirectInterface(ctx, session)
 	default:
 		return fmt.Errorf("unsupported session type: %s", session.Type)
 	}
@@ -214,6 +216,31 @@ func configureGreInterface(ctx context.Context, session *BgpSession) error {
 
 	log.Printf("Successfully configured %s interface %s for session %s",
 		session.Type, session.Interface, session.UUID)
+	return nil
+}
+
+// configureDirectInterface configures an existing physical interface for direct Ethernet peering.
+// Unlike wireguard/gre, no tunnel is created — the interface must already exist.
+func configureDirectInterface(ctx context.Context, session *BgpSession) error {
+	// Verify the interface exists
+	if !interfaceExists(session.Interface) {
+		return fmt.Errorf("interface %s does not exist — for direct Ethernet, the physical interface must be pre-configured", session.Interface)
+	}
+
+	if err := configureIPAddresses(ctx, session); err != nil {
+		return err
+	}
+
+	if err := setInterfaceMTU(ctx, session.Interface, session.MTU, "Direct MTU"); err != nil {
+		return err
+	}
+
+	if err := bringUpInterface(ctx, session); err != nil {
+		return fmt.Errorf("failed to bring up direct interface: %v", err)
+	}
+
+	log.Printf("Successfully configured direct interface %s for session %s",
+		session.Interface, session.UUID)
 	return nil
 }
 
@@ -445,6 +472,9 @@ func getCommunityValues(sessionType string) (int, int) {
 	case "gre", "ip6gre":
 		ifBwCommunity = cfg.GRE.DN42BandwidthCommunity
 		ifSecCommunity = cfg.GRE.DN42InterfaceSecurityCommunity
+	case "direct":
+		ifBwCommunity = cfg.Direct.DN42BandwidthCommunity
+		ifSecCommunity = cfg.Direct.DN42InterfaceSecurityCommunity
 	}
 
 	return ifBwCommunity, ifSecCommunity

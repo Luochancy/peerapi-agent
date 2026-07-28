@@ -146,6 +146,8 @@ func nodePassthroughInfo(w http.ResponseWriter, r *http.Request) {
 		getGREPassthroughInfo(w, &req, false)
 	case "ip6gre":
 		getGREPassthroughInfo(w, &req, true)
+	case "direct":
+		getDirectPassthroughInfo(w, &req)
 	default:
 		sendJSONResponse(w, http.StatusBadRequest, "Link(Interface) type not supported", nil)
 	}
@@ -234,6 +236,29 @@ func getGREPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest, i
 			"- Keep in mind that GRE Tunnels are not safe, as traffic is not going to be encrypted\n- You can create only 1 session with the same endpoint\n- You must use IP instead of hostname for endpoint\n\n**Endpoint**: ```%s```\n\n**Tunnel Type**: ```%s``` , **TTL**: ```255```",
 			endpoint,
 			tunnelType,
+		),
+	})
+}
+
+// getDirectPassthroughInfo generates passthrough information for direct Ethernet sessions
+func getDirectPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest) {
+	// Direct Ethernet doesn't need a port (no tunnel) — just the ASN
+	data := map[string]any{
+		"asn": req.ASN,
+	}
+
+	// Create JWT token
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims(data))
+	tokenString, err := token.SignedString([]byte(cfg.PeerAPI.SessionPassthroughJwtSecert))
+	if err != nil {
+		sendJSONResponse(w, http.StatusInternalServerError, "Failed to create token", nil)
+		return
+	}
+
+	sendJSONResponse(w, 0, "OK", map[string]string{
+		"passthrough": tokenString,
+		"info": fmt.Sprintf(
+			"- Direct Ethernet peering — no tunnel encryption\n- You must configure the physical interface on both sides\n- The remote peer's Ethernet endpoint (MAC or IP) is required\n\n**Tunnel Type**: ```Direct Ethernet``` , **MTU**: ```1500```",
 		),
 	})
 }
