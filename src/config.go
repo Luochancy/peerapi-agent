@@ -91,8 +91,12 @@ type greConfig struct {
 }
 
 type directConfig struct {
-	DN42BandwidthCommunity         int `toml:"dn42BandwidthCommunity"`
-	DN42InterfaceSecurityCommunity int `toml:"dn42InterfaceSecurityCommunity"`
+	DefaultMTU                       int    `toml:"defaultMTU"`
+	LocalIPv4                        string `toml:"localIPv4"`
+	LocalIPv6                        string `toml:"localIPv6"`
+	LocalIPv6LinkLocal               string `toml:"localIPv6LinkLocal"`
+	DN42BandwidthCommunity           int    `toml:"dn42BandwidthCommunity"`
+	DN42InterfaceSecurityCommunity   int    `toml:"dn42InterfaceSecurityCommunity"`
 }
 
 type loggerConfig struct {
@@ -376,6 +380,10 @@ dn42BandwidthCommunity = 24
 dn42InterfaceSecurityCommunity = 31
 
 [direct]
+defaultMTU = 1500
+localIPv4 = ""
+localIPv6 = ""
+localIPv6LinkLocal = ""
 dn42BandwidthCommunity = 24
 dn42InterfaceSecurityCommunity = 34
 

@@ -242,7 +242,7 @@ func getGREPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest, i
 
 // getDirectPassthroughInfo generates passthrough information for direct Ethernet sessions
 func getDirectPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest) {
-	// Direct Ethernet doesn't need a port (no tunnel) — just the ASN
+	// Direct Ethernet doesn't need a port (no tunnel) — just the ASN and default MTU
 	data := map[string]any{
 		"asn": req.ASN,
 	}
@@ -255,11 +255,14 @@ func getDirectPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest
 		return
 	}
 
-	sendJSONResponse(w, 0, "OK", map[string]string{
+	// Return structured direct local IP data for frontend rendering
+	sendJSONResponse(w, 0, "OK", map[string]any{
 		"passthrough": tokenString,
-		"info": fmt.Sprintf(
-			"- Direct Ethernet peering — no tunnel encryption\n- You must configure the physical interface on both sides\n- The remote peer's Ethernet endpoint (MAC or IP) is required\n\n**Tunnel Type**: ```Direct Ethernet``` , **MTU**: ```1500```",
-		),
+		"directLocalIps": map[string]string{
+			"ipv4":          cfg.Direct.LocalIPv4,
+			"ipv6":          cfg.Direct.LocalIPv6,
+			"ipv6LinkLocal": cfg.Direct.LocalIPv6LinkLocal,
+		},
 	})
 }
 
