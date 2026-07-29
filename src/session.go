@@ -223,7 +223,11 @@ func configureGreInterface(ctx context.Context, session *BgpSession) error {
 // Unlike wireguard/gre, no tunnel is created — the interface must already exist.
 func configureDirectInterface(ctx context.Context, session *BgpSession) error {
 	// Verify the interface exists
-	if !interfaceExists(session.Interface) {
+	exists, err := interfaceExists(session.Interface)
+	if err != nil {
+		return fmt.Errorf("failed to check interface %s: %v", session.Interface, err)
+	}
+	if !exists {
 		return fmt.Errorf("interface %s does not exist — for direct Ethernet, the physical interface must be pre-configured", session.Interface)
 	}
 
