@@ -516,8 +516,8 @@ func validateWireGuardPublicKey(key string) error {
 // validateEndpoint validates endpoint addresses (IP:port or hostname:port)
 func validateEndpoint(endpoint, sessionType string) error {
 	if endpoint == "" {
-		if sessionType == "wireguard" {
-			return nil // WireGuard can work without endpoint for incoming connections
+		if sessionType == "wireguard" || sessionType == "direct" {
+			return nil // WireGuard can work without endpoint for incoming connections; direct Ethernet uses pre-configured physical interfaces
 		}
 		return fmt.Errorf("endpoint is required for this session type")
 	}
@@ -603,8 +603,8 @@ func validateSessionInputs(session *BgpSession) error {
 		if err := validateWireGuardPublicKey(session.Credential); err != nil {
 			return err
 		}
-	case "gre", "ip6gre":
-		// GRE/IP6GRE sessions do not require credentials, so we skip validation
+	case "gre", "ip6gre", "direct":
+		// GRE/IP6GRE/direct sessions do not require credentials, so we skip validation
 	default:
 		return fmt.Errorf("unsupported session type")
 	}

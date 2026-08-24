@@ -259,10 +259,11 @@ func getDirectPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest
 	sendJSONResponse(w, 0, "OK", map[string]any{
 		"passthrough": tokenString,
 		"directLocalIps": map[string]any{
-			"ipv4":          cfg.Direct.LocalIPv4,
-			"ipv6":          cfg.Direct.LocalIPv6,
-			"ipv6LinkLocal": cfg.Direct.LocalIPv6LinkLocal,
-			"defaultMTU":    cfg.Direct.DefaultMTU,
+			"ipv4":            cfg.Direct.LocalIPv4,
+			"ipv6":            cfg.Direct.LocalIPv6,
+			"ipv6LinkLocal":   cfg.Direct.LocalIPv6LinkLocal,
+			"defaultMTU":      cfg.Direct.DefaultMTU,
+			"defaultInterface": cfg.Direct.DefaultInterface,
 		},
 	})
 }

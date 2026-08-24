@@ -82,9 +82,17 @@ func deleteSession(session *BgpSession) error {
 	}
 
 	var interfaceErr error
-	if err := deleteInterface(session.Interface); err != nil {
-		log.Printf("Warning: Failed to delete interface %s: %v", session.Interface, err)
-		interfaceErr = err
+	if session.Type == "direct" {
+		// Direct Ethernet: clean up IP addresses but keep the physical interface intact
+		if err := cleanupDirectInterface(session); err != nil {
+			log.Printf("Warning: Failed to cleanup direct interface %s: %v", session.Interface, err)
+			interfaceErr = err
+		}
+	} else {
+		if err := deleteInterface(session.Interface); err != nil {
+			log.Printf("Warning: Failed to delete interface %s: %v", session.Interface, err)
+			interfaceErr = err
+		}
 	}
 
 	birdErr := deleteBird(session)
@@ -412,6 +420,41 @@ func deleteInterface(iface string) error {
 	}
 
 	log.Printf("Successfully deleted interface %s", iface)
+	return nil
+}
+
+// cleanupDirectInterface removes only the IP addresses added by this session from a physical interface.
+// Unlike deleteInterface, this preserves the physical interface for other sessions.
+func cleanupDirectInterface(session *BgpSession) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	addresses := []struct {
+		local     string
+		peer      string
+		prefixLen int
+		label     string
+	}{
+		{cfg.IP.IPv4, session.IPv4, 32, "IPv4"},
+		{cfg.IP.IPv6LinkLocal, session.IPv6LinkLocal, 64, "IPv6 link-local"},
+		{cfg.IP.IPv6, session.IPv6, 128, "IPv6"},
+	}
+
+	for _, addr := range addresses {
+		if addr.local == "" {
+			continue
+		}
+		args := []string{"addr", "del", "dev", session.Interface, ensureCIDR(addr.local, addr.prefixLen)}
+		if addr.peer != "" {
+			args = append(args, "peer", ensureCIDR(addr.peer, addr.prefixLen))
+		}
+		if output, err := runIPWithCtx(ctx, args...); err != nil {
+			log.Printf("Warning: failed to remove %s address from interface %s: %v (output: \"%s\")",
+				addr.label, session.Interface, err, output)
+		}
+	}
+
+	log.Printf("Successfully cleaned up direct interface %s for session %s", session.Interface, session.UUID)
 	return nil
 }
 

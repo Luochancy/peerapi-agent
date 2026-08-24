@@ -92,6 +92,7 @@ type greConfig struct {
 
 type directConfig struct {
 	DefaultMTU                       int    `toml:"defaultMTU"`
+	DefaultInterface                 string `toml:"defaultInterface"`
 	LocalIPv4                        string `toml:"localIPv4"`
 	LocalIPv6                        string `toml:"localIPv6"`
 	LocalIPv6LinkLocal               string `toml:"localIPv6LinkLocal"`
@@ -381,6 +382,7 @@ dn42InterfaceSecurityCommunity = 31
 
 [direct]
 defaultMTU = 1500
+defaultInterface = ""
 localIPv4 = ""
 localIPv6 = ""
 localIPv6LinkLocal = ""

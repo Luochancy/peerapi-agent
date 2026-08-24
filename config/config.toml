@@ -60,6 +60,15 @@ localEndpointDesc6 = ""
 dn42BandwidthCommunity = 24
 dn42InterfaceSecurityCommunity = 31
 
+[direct]
+defaultMTU = 1500
+defaultInterface = ""
+localIPv4 = ""
+localIPv6 = ""
+localIPv6LinkLocal = ""
+dn42BandwidthCommunity = 24
+dn42InterfaceSecurityCommunity = 34
+
 [peerProbe]
 enabled = true
 intervalSeconds = 300
