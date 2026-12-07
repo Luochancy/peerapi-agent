@@ -14,6 +14,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,6 +32,67 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 )
+
+func sanitizeBirdSymbol(iface string) string {
+	s := strings.ReplaceAll(iface, "-", "_")
+	s = strings.ReplaceAll(s, ".", "_")
+	return s
+}
+
+func shortSessionID(uuid string) string {
+	clean := strings.ReplaceAll(uuid, "-", "")
+	if len(clean) > 6 {
+		return clean[len(clean)-6:]
+	}
+	return clean
+}
+
+func birdSessionName(session *BgpSession) string {
+	sanitized := sanitizeBirdSymbol(session.Interface)
+	if session.Type == "direct" && session.UUID != "" {
+		return fmt.Sprintf("DN42_%d_%s_%s", session.ASN, sanitized, shortSessionID(session.UUID))
+	}
+	return fmt.Sprintf("DN42_%d_%s", session.ASN, sanitized)
+}
+
+func birdPeerConfPath(session *BgpSession) string {
+	sanitized := sanitizeBirdSymbol(session.Interface)
+	if session.Type == "direct" && session.UUID != "" {
+		return path.Join(cfg.Bird.BGPPeerConfDir, fmt.Sprintf("%s_%d_%s.conf", sanitized, session.ASN, shortSessionID(session.UUID)))
+	}
+	return path.Join(cfg.Bird.BGPPeerConfDir, sanitized+".conf")
+}
+
+func getSessionLocalIPs(session *BgpSession) (string, string, string) {
+	if session != nil && session.Type == "direct" {
+		v4 := cfg.Direct.LocalIPv4
+		if v4 == "" {
+			v4 = cfg.IP.IPv4
+		}
+		v6 := cfg.Direct.LocalIPv6
+		if v6 == "" {
+			v6 = cfg.IP.IPv6
+		}
+		v6ll := cfg.Direct.LocalIPv6LinkLocal
+		if v6ll == "" {
+			v6ll = cfg.IP.IPv6LinkLocal
+		}
+		return v4, v6, v6ll
+	}
+	return cfg.IP.IPv4, cfg.IP.IPv6, cfg.IP.IPv6LinkLocal
+}
+
+func writeBirdConfAtomically(confPath string, content []byte) error {
+	tmpPath := confPath + ".tmp"
+	if err := os.WriteFile(tmpPath, content, 0644); err != nil {
+		return fmt.Errorf("failed to write temporary BIRD config %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, confPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to atomically replace BIRD config %s: %w", confPath, err)
+	}
+	return nil
+}
 
 // SessionData holds the parsed JSON from the session.Data field
 type SessionData struct {
@@ -69,6 +131,17 @@ func configureSession(session *BgpSession) error {
 	}
 
 	if err := configureBird(session); err != nil {
+		// Roll back interface/probe route so failed BIRD configuration does not leave orphaned state
+		_ = removePeerProbeIPv6Route(session)
+		if session.Type == "direct" {
+			if cleanupErr := cleanupDirectInterface(session); cleanupErr != nil {
+				log.Printf("Warning: rollback cleanupDirectInterface failed for %s: %v", session.Interface, cleanupErr)
+			}
+		} else {
+			if cleanupErr := deleteInterface(session.Interface); cleanupErr != nil {
+				log.Printf("Warning: rollback deleteInterface failed for %s: %v", session.Interface, cleanupErr)
+			}
+		}
 		return fmt.Errorf("BIRD configuration failed: %w", err)
 	}
 
@@ -140,6 +213,15 @@ func configureWireguardInterface(ctx context.Context, session *BgpSession) error
 		return fmt.Errorf("failed to create wireguard interface: %v (output: \"%s\")", err, output)
 	}
 
+	success := false
+	defer func() {
+		if !success {
+			if err := deleteInterface(session.Interface); err != nil {
+				log.Printf("Warning: rollback failed to delete wireguard interface %s: %v", session.Interface, err)
+			}
+		}
+	}()
+
 	port, err := parseWireguardListenPort(session)
 	if err != nil {
 		return err
@@ -161,6 +243,7 @@ func configureWireguardInterface(ctx context.Context, session *BgpSession) error
 		return fmt.Errorf("failed to bring up %s interface: %v", session.Type, err)
 	}
 
+	success = true
 	log.Printf("Successfully configured WireGuard interface %s for session %s",
 		session.Interface, session.UUID)
 	return nil
@@ -210,6 +293,15 @@ func configureGreInterface(ctx context.Context, session *BgpSession) error {
 		return err
 	}
 
+	success := false
+	defer func() {
+		if !success {
+			if err := deleteInterface(session.Interface); err != nil {
+				log.Printf("Warning: rollback failed to delete %s interface %s: %v", session.Type, session.Interface, err)
+			}
+		}
+	}()
+
 	if err := configureIPAddresses(ctx, session); err != nil {
 		return err
 	}
@@ -222,6 +314,7 @@ func configureGreInterface(ctx context.Context, session *BgpSession) error {
 		return fmt.Errorf("failed to bring up %s interface: %v", session.Type, err)
 	}
 
+	success = true
 	log.Printf("Successfully configured %s interface %s for session %s",
 		session.Type, session.Interface, session.UUID)
 	return nil
@@ -230,6 +323,11 @@ func configureGreInterface(ctx context.Context, session *BgpSession) error {
 // configureDirectInterface configures an existing physical interface for direct Ethernet peering.
 // Unlike wireguard/gre, no tunnel is created — the interface must already exist.
 func configureDirectInterface(ctx context.Context, session *BgpSession) error {
+	// Defense in depth: if defaultInterface is configured, only allow direct sessions on that interface
+	if cfg.Direct.DefaultInterface != "" && session.Interface != cfg.Direct.DefaultInterface {
+		return fmt.Errorf("interface %s is not permitted for direct Ethernet (expected %s)", session.Interface, cfg.Direct.DefaultInterface)
+	}
+
 	// Verify the interface exists
 	exists, err := interfaceExists(session.Interface)
 	if err != nil {
@@ -239,20 +337,55 @@ func configureDirectInterface(ctx context.Context, session *BgpSession) error {
 		return fmt.Errorf("interface %s does not exist — for direct Ethernet, the physical interface must be pre-configured", session.Interface)
 	}
 
-	if err := configureIPAddresses(ctx, session); err != nil {
+	if err := configureDirectIPAddresses(ctx, session); err != nil {
 		return err
 	}
 
-	if err := setInterfaceMTU(ctx, session.Interface, session.MTU, "Direct MTU"); err != nil {
-		return err
-	}
-
+	// Do not mutate MTU on a shared physical interface, as it affects all peers on that NIC.
 	if err := bringUpInterface(ctx, session); err != nil {
 		return fmt.Errorf("failed to bring up direct interface: %v", err)
 	}
 
 	log.Printf("Successfully configured direct interface %s for session %s",
 		session.Interface, session.UUID)
+	return nil
+}
+
+func configureDirectIPAddresses(ctx context.Context, session *BgpSession) error {
+	ipAddresses := []struct {
+		value string
+		label string
+	}{
+		{session.IPv4, "IPv4"},
+		{session.IPv6, "IPv6"},
+		{session.IPv6LinkLocal, "IPv6 Link Local"},
+	}
+
+	for _, ipAddr := range ipAddresses {
+		if allowed, err := validateInterfaceIP(ipAddr.value); !allowed {
+			return fmt.Errorf("%s address %s validation failed: %v", ipAddr.label, ipAddr.value, err)
+		}
+	}
+
+	localIPv4, localIPv6, localIPv6LL := getSessionLocalIPs(session)
+
+	// Only program families where this peer actually has an address, using idempotent `ip addr replace`
+	if session.IPv4 != "" && localIPv4 != "" {
+		if err := replaceInterfaceAddress(ctx, session.Interface, localIPv4, session.IPv4, 32, "IPv4"); err != nil {
+			return err
+		}
+	}
+	if session.IPv6LinkLocal != "" && localIPv6LL != "" {
+		if err := replaceInterfaceAddress(ctx, session.Interface, localIPv6LL, session.IPv6LinkLocal, 64, "IPv6 link-local"); err != nil {
+			return err
+		}
+	}
+	if session.IPv6 != "" && localIPv6 != "" {
+		if err := replaceInterfaceAddress(ctx, session.Interface, localIPv6, session.IPv6, 128, "IPv6"); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -312,13 +445,14 @@ func configureIPAddresses(ctx context.Context, session *BgpSession) error {
 }
 
 func configureWireguardAddresses(ctx context.Context, session *BgpSession) error {
+	// Validate peer-supplied IP addresses against blacklist/public policy (not local cfg.IP.*)
 	ipAddresses := []struct {
 		value string
 		label string
 	}{
-		{cfg.IP.IPv4, "IPv4"},
-		{cfg.IP.IPv6, "IPv6"},
-		{cfg.IP.IPv6LinkLocal, "IPv6 Link Local"},
+		{session.IPv4, "IPv4"},
+		{session.IPv6, "IPv6"},
+		{session.IPv6LinkLocal, "IPv6 Link Local"},
 	}
 
 	for _, ipAddr := range ipAddresses {
@@ -327,7 +461,7 @@ func configureWireguardAddresses(ctx context.Context, session *BgpSession) error
 		}
 	}
 
-	if err := addInterfaceAddress(ctx, session.Interface, cfg.IP.IPv4, "", 32, "IPv4"); err != nil {
+	if err := addInterfaceAddress(ctx, session.Interface, cfg.IP.IPv4, session.IPv4, 32, "IPv4"); err != nil {
 		return err
 	}
 
@@ -335,7 +469,7 @@ func configureWireguardAddresses(ctx context.Context, session *BgpSession) error
 		return err
 	}
 
-	if err := addInterfaceAddress(ctx, session.Interface, cfg.IP.IPv6, "", 128, "IPv6"); err != nil {
+	if err := addInterfaceAddress(ctx, session.Interface, cfg.IP.IPv6, session.IPv6, 128, "IPv6"); err != nil {
 		return err
 	}
 
@@ -348,7 +482,7 @@ func setIPv6InterfaceRoute(ctx context.Context, session *BgpSession) error {
 		return fmt.Errorf("invalid IPv6 address for session %s", session.UUID)
 	}
 
-	if output, err := runIPWithCtx(ctx, "-6", "route", "add", dest, "dev", session.Interface); err != nil {
+	if output, err := runIPWithCtx(ctx, "-6", "route", "replace", dest, "dev", session.Interface); err != nil {
 		return fmt.Errorf("failed to add IPv6 route: %v (output: \"%s\")", err, output)
 	}
 
@@ -363,16 +497,18 @@ func applySysctlSettings(ctx context.Context, interfaceName string) {
 		return "0"
 	}
 
+	// Linux sysctl uses "/" instead of "." inside interface names (e.g. VLAN eth0.100 -> eth0/100)
+	sysctlIface := strings.ReplaceAll(interfaceName, ".", "/")
 	sysctlParams := map[string]struct {
 		value string
 		desc  string
 	}{
-		fmt.Sprintf("net.ipv4.conf.%s.forwarding", interfaceName):   {boolToStr(cfg.Sysctl.IfaceIPForwarding), "IPv4 forwarding"},
-		fmt.Sprintf("net.ipv6.conf.%s.forwarding", interfaceName):   {boolToStr(cfg.Sysctl.IfaceIP6Forwarding), "IPv6 forwarding"},
-		fmt.Sprintf("net.ipv6.conf.%s.accept_ra", interfaceName):    {boolToStr(cfg.Sysctl.IfaceIP6AcceptRA), "IPv6 Router Advertisement acceptance"},
-		fmt.Sprintf("net.ipv6.conf.%s.autoconf", interfaceName):     {boolToStr(cfg.Sysctl.IfaceIP6AutoConfig), "IPv6 autoconfiguration"},
-		fmt.Sprintf("net.ipv4.conf.%s.rp_filter", interfaceName):    {strconv.Itoa(cfg.Sysctl.IfaceRPFilter), "Reverse Path Filter"},
-		fmt.Sprintf("net.ipv4.conf.%s.accept_local", interfaceName): {boolToStr(cfg.Sysctl.IfaceAcceptLocal), "Accept local traffic"},
+		fmt.Sprintf("net.ipv4.conf.%s.forwarding", sysctlIface):   {boolToStr(cfg.Sysctl.IfaceIPForwarding), "IPv4 forwarding"},
+		fmt.Sprintf("net.ipv6.conf.%s.forwarding", sysctlIface):   {boolToStr(cfg.Sysctl.IfaceIP6Forwarding), "IPv6 forwarding"},
+		fmt.Sprintf("net.ipv6.conf.%s.accept_ra", sysctlIface):    {boolToStr(cfg.Sysctl.IfaceIP6AcceptRA), "IPv6 Router Advertisement acceptance"},
+		fmt.Sprintf("net.ipv6.conf.%s.autoconf", sysctlIface):     {boolToStr(cfg.Sysctl.IfaceIP6AutoConfig), "IPv6 autoconfiguration"},
+		fmt.Sprintf("net.ipv4.conf.%s.rp_filter", sysctlIface):    {strconv.Itoa(cfg.Sysctl.IfaceRPFilter), "Reverse Path Filter"},
+		fmt.Sprintf("net.ipv4.conf.%s.accept_local", sysctlIface): {boolToStr(cfg.Sysctl.IfaceAcceptLocal), "Accept local traffic"},
 	}
 
 	for param, config := range sysctlParams {
@@ -423,34 +559,48 @@ func deleteInterface(iface string) error {
 	return nil
 }
 
-// cleanupDirectInterface removes only the IP addresses added by this session from a physical interface.
-// Unlike deleteInterface, this preserves the physical interface for other sessions.
+// cleanupDirectInterface removes only peer-scoped IP addresses and routes added by this session.
+// Unlike deleteInterface, this preserves the physical interface and shared local IPs for other sessions.
 func cleanupDirectInterface(session *BgpSession) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	localIPv4, localIPv6, localIPv6LL := getSessionLocalIPs(session)
 	addresses := []struct {
 		local     string
 		peer      string
 		prefixLen int
 		label     string
 	}{
-		{cfg.IP.IPv4, session.IPv4, 32, "IPv4"},
-		{cfg.IP.IPv6LinkLocal, session.IPv6LinkLocal, 64, "IPv6 link-local"},
-		{cfg.IP.IPv6, session.IPv6, 128, "IPv6"},
+		{localIPv4, session.IPv4, 32, "IPv4"},
+		{localIPv6LL, session.IPv6LinkLocal, 64, "IPv6 link-local"},
+		{localIPv6, session.IPv6, 128, "IPv6"},
 	}
 
 	for _, addr := range addresses {
-		if addr.local == "" {
+		// Never delete bare local IPs without a peer scope — doing so removes the router's shared IP!
+		if addr.local == "" || addr.peer == "" {
 			continue
 		}
-		args := []string{"addr", "del", "dev", session.Interface, ensureCIDR(addr.local, addr.prefixLen)}
-		if addr.peer != "" {
-			args = append(args, "peer", ensureCIDR(addr.peer, addr.prefixLen))
-		}
+		args := []string{"addr", "del", "dev", session.Interface, ensureCIDR(addr.local, addr.prefixLen), "peer", ensureCIDR(addr.peer, addr.prefixLen)}
 		if output, err := runIPWithCtx(ctx, args...); err != nil {
-			log.Printf("Warning: failed to remove %s address from interface %s: %v (output: \"%s\")",
-				addr.label, session.Interface, err, output)
+			if !isIgnorableRouteError(output) && !strings.Contains(output, "Cannot assign requested address") {
+				log.Printf("Warning: failed to remove %s address from interface %s: %v (output: \"%s\")",
+					addr.label, session.Interface, err, output)
+			}
+		}
+	}
+
+	// Clean up the /128 IPv6 device route installed by bringUpInterface
+	if session.IPv6 != "" {
+		dest := ensureCIDR(session.IPv6, 128)
+		if dest != "" {
+			if output, err := runIPWithCtx(ctx, "-6", "route", "del", dest, "dev", session.Interface); err != nil {
+				if !isIgnorableRouteError(output) {
+					log.Printf("Warning: failed to remove IPv6 route %s from interface %s: %v (output: \"%s\")",
+						dest, session.Interface, err, output)
+				}
+			}
 		}
 	}
 
@@ -459,17 +609,11 @@ func cleanupDirectInterface(session *BgpSession) error {
 }
 
 func configureBird(session *BgpSession) error {
-	// Replace dashes with underscores for file naming consistency
-	sanitizedInterface := strings.ReplaceAll(session.Interface, "-", "_")
-	confPath := path.Join(cfg.Bird.BGPPeerConfDir, sanitizedInterface+".conf")
+	confPath := birdPeerConfPath(session)
 	log.Printf("Configuring BIRD for session %s (interface: %s)", session.UUID, session.Interface)
 
 	birdConfMutex.Lock()
 	defer birdConfMutex.Unlock()
-
-	if err := os.Remove(confPath); err != nil && !os.IsNotExist(err) {
-		log.Printf("Warning: Failed to remove existing BIRD config at %s: %v", confPath, err)
-	}
 
 	if cfg.Bird.BGPPeerConfTemplate == nil {
 		return fmt.Errorf("BIRD peer configuration template is not initialized")
@@ -479,29 +623,27 @@ func configureBird(session *BgpSession) error {
 	mpBGP := slices.Contains(session.Extensions, "mp-bgp")
 	extendedNexthop := slices.Contains(session.Extensions, "extended-nexthop")
 
-	outFile, err := os.Create(confPath)
-	if err != nil {
-		return fmt.Errorf("failed to create BIRD config file %s: %v", confPath, err)
-	}
-	defer outFile.Close()
+	sessionName := birdSessionName(session)
 
-	// Replace dashes with underscores for BIRD compatibility
-	sessionName := fmt.Sprintf("DN42_%d_%s", session.ASN, sanitizedInterface)
-
+	var rendered bytes.Buffer
 	if mpBGP {
-		if err := generateMPBGPConfig(outFile, session, sessionName, extendedNexthop, ifBwCommunity, ifSecCommunity); err != nil {
+		if err := generateMPBGPConfig(&rendered, session, sessionName, extendedNexthop, ifBwCommunity, ifSecCommunity); err != nil {
 			return err
 		}
 	} else {
-		if err := generateTraditionalBGPConfig(outFile, session, sessionName, extendedNexthop, ifBwCommunity, ifSecCommunity); err != nil {
+		if err := generateTraditionalBGPConfig(&rendered, session, sessionName, extendedNexthop, ifBwCommunity, ifSecCommunity); err != nil {
 			return err
 		}
 	}
 
+	if err := writeBirdConfAtomically(confPath, rendered.Bytes()); err != nil {
+		return err
+	}
+
 	if ok, err := birdPool.Configure(); err != nil {
-		log.Printf("failed to configure BIRD: %v", err)
+		return fmt.Errorf("failed to reload BIRD: %w", err)
 	} else if !ok {
-		log.Printf("BIRD configuration failed")
+		return fmt.Errorf("BIRD configuration reload failed")
 	}
 
 	log.Printf("Configured BIRD for session %s", session.UUID)
@@ -527,20 +669,19 @@ func getCommunityValues(sessionType string) (int, int) {
 	return ifBwCommunity, ifSecCommunity
 }
 
-func generateMPBGPConfig(outFile *os.File, session *BgpSession, sessionName string, extendedNexthop bool, ifBwCommunity, ifSecCommunity int) error {
-	interfaceAddr, err := getNeighborAddress(session)
+func generateMPBGPConfig(out *bytes.Buffer, session *BgpSession, sessionName string, extendedNexthop bool, ifBwCommunity, ifSecCommunity int) error {
+	interfaceAddr, neighborFamily, err := getNeighborAddressAndFamily(session)
 	if err != nil {
 		return err
 	}
-	sourceAddr := getBirdSourceAddress()
+	sourceAddr := getBirdSourceAddress(session, neighborFamily)
 
 	filterParamsIPv4 := fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
 	filterParamsIPv6 := fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
 
-	sanitizedInterface := strings.ReplaceAll(session.Interface, "-", "_")
 	templateData := BirdTemplateData{
 		SessionName:       sessionName,
-		Interface:         sanitizedInterface,
+		Interface:         session.Interface,
 		InterfaceAddr:     interfaceAddr,
 		SourceAddress:     sourceAddr,
 		ASN:               session.ASN,
@@ -553,28 +694,29 @@ func generateMPBGPConfig(outFile *os.File, session *BgpSession, sessionName stri
 		FilterParamsIPv6:  filterParamsIPv6,
 	}
 
-	if err := cfg.Bird.BGPPeerConfTemplate.Execute(outFile, templateData); err != nil {
+	if err := cfg.Bird.BGPPeerConfTemplate.Execute(out, templateData); err != nil {
 		return fmt.Errorf("failed to generate MP-BGP config: %v", err)
 	}
 
 	return nil
 }
 
-func generateTraditionalBGPConfig(outFile *os.File, session *BgpSession, sessionName string, extendedNexthop bool, ifBwCommunity, ifSecCommunity int) error {
-	sourceAddr := getBirdSourceAddress()
-
+func generateTraditionalBGPConfig(out *bytes.Buffer, session *BgpSession, sessionName string, extendedNexthop bool, ifBwCommunity, ifSecCommunity int) error {
 	if session.IPv6LinkLocal != "" || session.IPv6 != "" {
 		var interfaceAddr string
+		var neighborFamily string
 		if session.IPv6LinkLocal != "" {
 			interfaceAddr = fmt.Sprintf("%s%%'%s'", session.IPv6LinkLocal, session.Interface)
+			neighborFamily = "ipv6ll"
 		} else {
 			interfaceAddr = session.IPv6
+			neighborFamily = "ipv6"
 		}
+		sourceAddr := getBirdSourceAddress(session, neighborFamily)
 
-		sanitizedInterface := strings.ReplaceAll(session.Interface, "-", "_")
 		templateData := BirdTemplateData{
 			SessionName:       sessionName + "_v6",
-			Interface:         sanitizedInterface,
+			Interface:         session.Interface,
 			InterfaceAddr:     interfaceAddr,
 			SourceAddress:     sourceAddr,
 			ASN:               session.ASN,
@@ -587,16 +729,16 @@ func generateTraditionalBGPConfig(outFile *os.File, session *BgpSession, session
 			FilterParamsIPv6:  fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6)),
 		}
 
-		if err := cfg.Bird.BGPPeerConfTemplate.Execute(outFile, templateData); err != nil {
+		if err := cfg.Bird.BGPPeerConfTemplate.Execute(out, templateData); err != nil {
 			return fmt.Errorf("failed to generate IPv6 BGP config: %v", err)
 		}
 	}
 
 	if session.IPv4 != "" {
-		sanitizedInterface := strings.ReplaceAll(session.Interface, "-", "_")
+		sourceAddr := getBirdSourceAddress(session, "ipv4")
 		templateData := BirdTemplateData{
 			SessionName:       sessionName + "_v4",
-			Interface:         sanitizedInterface,
+			Interface:         session.Interface,
 			InterfaceAddr:     session.IPv4,
 			SourceAddress:     sourceAddr,
 			ASN:               session.ASN,
@@ -609,7 +751,7 @@ func generateTraditionalBGPConfig(outFile *os.File, session *BgpSession, session
 			FilterParamsIPv6:  fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6)),
 		}
 
-		if err := cfg.Bird.BGPPeerConfTemplate.Execute(outFile, templateData); err != nil {
+		if err := cfg.Bird.BGPPeerConfTemplate.Execute(out, templateData); err != nil {
 			return fmt.Errorf("failed to generate IPv4 BGP config: %v", err)
 		}
 	}
@@ -617,48 +759,51 @@ func generateTraditionalBGPConfig(outFile *os.File, session *BgpSession, session
 	return nil
 }
 
-func getNeighborAddress(session *BgpSession) (string, error) {
+func getNeighborAddressAndFamily(session *BgpSession) (string, string, error) {
 	if session.IPv6LinkLocal != "" {
-		return fmt.Sprintf("%s%%'%s'", session.IPv6LinkLocal, session.Interface), nil
+		return fmt.Sprintf("%s%%'%s'", session.IPv6LinkLocal, session.Interface), "ipv6ll", nil
 	}
 	if session.IPv6 != "" {
-		return session.IPv6, nil
+		return session.IPv6, "ipv6", nil
 	}
 	if session.IPv4 != "" {
-		return session.IPv4, nil
+		return session.IPv4, "ipv4", nil
 	}
 
-	return "", fmt.Errorf("no valid interface addresses for peering session %s", session.UUID)
+	return "", "", fmt.Errorf("no valid interface addresses for peering session %s", session.UUID)
 }
 
-func getBirdSourceAddress() string {
-	if addr := stripCIDRSuffix(cfg.IP.IPv6LinkLocal); addr != "" {
-		return addr
+func getBirdSourceAddress(session *BgpSession, neighborFamily string) string {
+	localIPv4, localIPv6, localIPv6LL := getSessionLocalIPs(session)
+	switch neighborFamily {
+	case "ipv4":
+		return stripCIDRSuffix(localIPv4)
+	case "ipv6ll":
+		return stripCIDRSuffix(localIPv6LL)
+	case "ipv6":
+		return stripCIDRSuffix(localIPv6)
+	default:
+		return ""
 	}
-	return stripCIDRSuffix(cfg.IP.IPv6)
 }
 
 func deleteBird(session *BgpSession) error {
-	// Replace dashes with underscores for file naming consistency
-	sanitizedInterface := strings.ReplaceAll(session.Interface, "-", "_")
-	confPath := path.Join(cfg.Bird.BGPPeerConfDir, sanitizedInterface+".conf")
-	// log.Printf("Removing BIRD configuration for session %s (interface: %s)", session.UUID, session.Interface)
+	confPath := birdPeerConfPath(session)
 
 	birdConfMutex.Lock()
 	defer birdConfMutex.Unlock()
 
 	if err := os.Remove(confPath); err != nil {
 		if os.IsNotExist(err) {
-			// log.Printf("BIRD configuration file %s does not exist, nothing to remove", confPath)
 			return nil
 		}
 		return fmt.Errorf("failed to remove BIRD configuration file %s: %v", confPath, err)
 	}
 
 	if ok, err := birdPool.Configure(); err != nil {
-		log.Printf("failed to configure BIRD: %v", err)
+		return fmt.Errorf("failed to reload BIRD after deleting %s: %w", confPath, err)
 	} else if !ok {
-		log.Printf("BIRD configuration failed")
+		return fmt.Errorf("BIRD configuration reload failed after deleting %s", confPath)
 	}
 
 	log.Printf("Successfully removed BIRD configuration for session %s", session.UUID)
@@ -675,7 +820,8 @@ func ensurePeerProbeIPv6Route(session *BgpSession) error {
 		return fmt.Errorf("session %s has no IPv6 next hop for probe route", session.UUID)
 	}
 
-	localIPv6 := stripCIDRSuffix(cfg.IP.IPv6)
+	_, rawLocalIPv6, _ := getSessionLocalIPs(session)
+	localIPv6 := stripCIDRSuffix(rawLocalIPv6)
 	if localIPv6 == "" {
 		return fmt.Errorf("ipConfig.ipv6 is required for probe route setup")
 	}
@@ -685,23 +831,13 @@ func ensurePeerProbeIPv6Route(session *BgpSession) error {
 		return fmt.Errorf("probeServerIPv6Prefix is required for probe route setup")
 	}
 
-	const maxAttempts = 100
-	baseMetric := peerProbeRouteMetric(session)
-	for attempt := range maxAttempts {
-		metric := baseMetric + uint32(attempt)
-		metricStr := strconv.FormatUint(uint64(metric), 10)
-		args := []string{"-6", "route", "add", dest, "via", nextHop, "src", localIPv6, "dev", session.Interface, "metric", metricStr}
-		if output, err := runIPCommand(args...); err != nil {
-			if !strings.Contains(output, "File exists") {
-				return fmt.Errorf("failed to install peer probe route for session %s (metric %s): %v (output: \"%s\")", session.UUID, metricStr, err, output)
-			}
-			continue
-		}
-
-		return nil
+	metricStr := strconv.FormatUint(uint64(peerProbeRouteMetric(session)), 10)
+	args := []string{"-6", "route", "replace", dest, "via", nextHop, "src", localIPv6, "dev", session.Interface, "metric", metricStr}
+	if output, err := runIPCommand(args...); err != nil {
+		return fmt.Errorf("failed to install peer probe route for session %s (metric %s): %v (output: \"%s\")", session.UUID, metricStr, err, output)
 	}
 
-	return fmt.Errorf("failed to install peer probe route for session %s: exhausted metric retries", session.UUID)
+	return nil
 }
 
 func removePeerProbeIPv6Route(session *BgpSession) error {
@@ -714,13 +850,15 @@ func removePeerProbeIPv6Route(session *BgpSession) error {
 		return nil
 	}
 
-	localIPv6 := stripCIDRSuffix(cfg.IP.IPv6)
+	_, rawLocalIPv6, _ := getSessionLocalIPs(session)
+	localIPv6 := stripCIDRSuffix(rawLocalIPv6)
 	dest := cfg.PeerAPI.ProbeServerIPv6Prefix
 	if localIPv6 == "" || dest == "" || !strings.Contains(dest, "/") {
 		return nil
 	}
 
-	if output, err := runIPCommand("-6", "route", "del", dest, "via", nextHop, "src", localIPv6, "dev", session.Interface); err != nil {
+	metricStr := strconv.FormatUint(uint64(peerProbeRouteMetric(session)), 10)
+	if output, err := runIPCommand("-6", "route", "del", dest, "via", nextHop, "src", localIPv6, "dev", session.Interface, "metric", metricStr); err != nil {
 		if isIgnorableRouteError(output) {
 			return nil
 		}
@@ -734,7 +872,8 @@ func shouldManagePeerProbeRoute(session *BgpSession) bool {
 	if session == nil || !cfg.PeerProbe.Enabled {
 		return false
 	}
-	if cfg.PeerAPI.ProbeServerIPv6 == "" || cfg.IP.IPv6 == "" {
+	_, rawLocalIPv6, _ := getSessionLocalIPs(session)
+	if cfg.PeerAPI.ProbeServerIPv6 == "" || stripCIDRSuffix(rawLocalIPv6) == "" {
 		return false
 	}
 	if session.Interface == "" {
@@ -769,6 +908,22 @@ func addInterfaceAddress(ctx context.Context, iface, local, peer string, prefixL
 	return nil
 }
 
+func replaceInterfaceAddress(ctx context.Context, iface, local, peer string, prefixLen int, label string) error {
+	if local == "" {
+		return nil
+	}
+
+	args := []string{"addr", "replace", "dev", iface, ensureCIDR(local, prefixLen)}
+	if peer != "" {
+		args = append(args, "peer", ensureCIDR(peer, prefixLen))
+	}
+
+	if output, err := runIPWithCtx(ctx, args...); err != nil {
+		return fmt.Errorf("failed to replace %s: %v (output: \"%s\")", label, err, output)
+	}
+	return nil
+}
+
 func setInterfaceMTU(ctx context.Context, iface string, mtu int, label string) error {
 	if output, err := runIPWithCtx(ctx, "link", "set", "mtu", strconv.Itoa(mtu), "dev", iface); err != nil {
 		return fmt.Errorf("failed to set %s: %v (output: \"%s\")", label, err, output)
@@ -790,6 +945,9 @@ func parseWireguardListenPort(session *BgpSession) (int, error) {
 	if sessionData.Passthrough == "" {
 		return 0, nil
 	}
+	if cfg.PeerAPI.SessionPassthroughJwtSecert == "" {
+		return 0, fmt.Errorf("sessionPassthroughJwtSecert is empty")
+	}
 
 	token, err := jwt.Parse(sessionData.Passthrough, func(token *jwt.Token) (any, error) {
 		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -806,25 +964,52 @@ func parseWireguardListenPort(session *BgpSession) (int, error) {
 		return 0, nil
 	}
 
+	// Verify ASN claim matches session ASN if present
+	if asnClaim, hasAsn := claims["asn"]; hasAsn {
+		var claimAsn uint
+		switch v := asnClaim.(type) {
+		case float64:
+			if v >= 0 {
+				claimAsn = uint(v)
+			}
+		case int:
+			if v >= 0 {
+				claimAsn = uint(v)
+			}
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n >= 0 {
+				claimAsn = uint(n)
+			}
+		}
+		if claimAsn != 0 && claimAsn != session.ASN {
+			return 0, fmt.Errorf("passthrough token ASN %d does not match session ASN %d", claimAsn, session.ASN)
+		}
+	}
+
 	portValue, exists := claims["port"]
 	if !exists {
 		return 0, nil
 	}
 
+	var port int
 	switch v := portValue.(type) {
 	case float64:
-		return int(v), nil
+		port = int(v)
 	case int:
-		return v, nil
+		port = v
 	case json.Number:
 		if p, err := v.Int64(); err == nil {
-			return int(p), nil
+			port = int(p)
 		} else {
 			return 0, fmt.Errorf("failed to decode port(current value: %v) for wireguard: %v", claims, err)
 		}
 	default:
 		return 0, fmt.Errorf("unexpected port value type(current value: %v) for wireguard", claims)
 	}
+	if port < 1 || port > 65535 {
+		return 0, fmt.Errorf("wireguard listen port %d out of valid range (1-65535)", port)
+	}
+	return port, nil
 }
 
 func runCommandWithOutput(ctx context.Context, binary string, args ...string) (string, error) {

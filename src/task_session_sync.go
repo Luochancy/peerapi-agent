@@ -27,7 +27,6 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,8 +47,8 @@ var (
 	// WireGuard public key: base64 encoded
 	base64Regex = regexp.MustCompile(`^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$`)
 
-	// Interface name: alphanumeric, underscore, hyphen, dot (Linux interface naming)
-	interfaceNameRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,15}$`)
+	// Interface name: alphanumeric start (prevents leading "-" CLI flag injection and "."/".."), up to 15 chars
+	interfaceNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$`)
 
 	// Hostname: RFC 1123 compliant
 	hostnameRegex = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
@@ -263,10 +262,14 @@ func processNewSession(session *BgpSession, nextLocal map[string]BgpSession) {
 		}
 
 	case PEERING_STATUS_QUEUED_FOR_DELETE:
+		// Best-effort cleanup in case this session was already configured before an agent restart
+		if err := deleteSession(session); err != nil {
+			log.Printf("[processNewSession] Warning: failed to clean up queued-for-delete session %s: %v", session.UUID, err)
+		}
 		err := reportNewStatusToCenter(session.UUID, PEERING_STATUS_DELETED, "")
 		if err == nil {
 			session.Status = PEERING_STATUS_DELETED
-			log.Printf("[processNewSession] Session %s is not locally synced but queued for deletion in PeerAPI DB, notifying and skipping", session.UUID)
+			log.Printf("[processNewSession] Session %s queued for deletion has been cleaned up and notified", session.UUID)
 		}
 
 	default:
@@ -294,6 +297,11 @@ func processChangedSession(newSession *BgpSession, oldSession *BgpSession, nextL
 		checkAndValidateSession(newSession)
 	}
 
+	// Clean up old resources first if interface or link type changed (or direct peer IPs changed) before reconfiguring
+	needsPreCleanup := oldSession.Interface != newSession.Interface ||
+		oldSession.Type != newSession.Type ||
+		(oldSession.Type == "direct" && (oldSession.IPv4 != newSession.IPv4 || oldSession.IPv6 != newSession.IPv6 || oldSession.IPv6LinkLocal != newSession.IPv6LinkLocal))
+
 	// Handle session based on its new status
 	var lastError string
 	switch newSession.Status {
@@ -314,6 +322,9 @@ func processChangedSession(newSession *BgpSession, oldSession *BgpSession, nextL
 		}
 
 	case PEERING_STATUS_QUEUED_FOR_SETUP:
+		if needsPreCleanup {
+			_ = deleteSession(oldSession)
+		}
 		err := configureSession(newSession)
 		if err != nil {
 			newSession.Status = PEERING_STATUS_PROBLEM
@@ -331,6 +342,9 @@ func processChangedSession(newSession *BgpSession, oldSession *BgpSession, nextL
 		}
 
 	case PEERING_STATUS_ENABLED:
+		if needsPreCleanup {
+			_ = deleteSession(oldSession)
+		}
 		err1 := configureSession(newSession)
 		if err1 != nil {
 			newSession.Status = PEERING_STATUS_PROBLEM
@@ -353,6 +367,9 @@ func processChangedSession(newSession *BgpSession, oldSession *BgpSession, nextL
 		}
 
 	case PEERING_STATUS_PROBLEM:
+		if needsPreCleanup {
+			_ = deleteSession(oldSession)
+		}
 		err1 := configureSession(newSession)
 		if err1 != nil {
 			lastError = err1.Error()
@@ -393,7 +410,11 @@ func processDeletedSession(session *BgpSession) {
 func mainSessionTask(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	ticker := time.NewTicker(time.Duration(cfg.PeerAPI.SyncInterval) * time.Second)
+	syncInterval := cfg.PeerAPI.SyncInterval
+	if syncInterval <= 0 {
+		syncInterval = 300
+	}
+	ticker := time.NewTicker(time.Duration(syncInterval) * time.Second)
 	defer ticker.Stop()
 
 	// Sync sessions immediately on startup
@@ -455,14 +476,19 @@ func syncSessions() {
 			processChangedSession(session, &oldSession, nextLocal)
 		}
 	}
-	// Handle sessions that were deleted from the remote side
+	// Collect deleted sessions under RLock, then release lock BEFORE running slow ip/BIRD teardown commands
+	var deletedSessions []BgpSession
 	sessionMutex.RLock()
 	for uuid, session := range localSessions {
 		if _, exists := remoteSessionUUIDs[uuid]; !exists {
-			processDeletedSession(&session)
+			deletedSessions = append(deletedSessions, session)
 		}
 	}
 	sessionMutex.RUnlock()
+
+	for i := range deletedSessions {
+		processDeletedSession(&deletedSessions[i])
+	}
 	// Update local sessions map
 	sessionMutex.Lock()
 	localSessions = nextLocal
@@ -522,18 +548,30 @@ func validateEndpoint(endpoint, sessionType string) error {
 		return fmt.Errorf("endpoint is required for this session type")
 	}
 
-	// Parse endpoint to separate host and port
+	// GRE / IP6GRE / direct endpoints are bare IPs (no port)
+	switch sessionType {
+	case "gre":
+		ip := net.ParseIP(endpoint)
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("invalid GRE endpoint (expected valid IPv4 address)")
+		}
+		return nil
+	case "ip6gre":
+		ip := net.ParseIP(endpoint)
+		if ip == nil || ip.To4() != nil {
+			return fmt.Errorf("invalid IP6GRE endpoint (expected valid IPv6 address)")
+		}
+		return nil
+	case "direct":
+		if net.ParseIP(endpoint) == nil {
+			return fmt.Errorf("invalid direct endpoint (expected valid IP address)")
+		}
+		return nil
+	}
+
+	// Parse endpoint to separate host and port (WireGuard, etc.)
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
-		// For GRE tunnels, endpoint is just an IP without port
-		// "missing port in address" error is expected if no port is given
-		// so we dismiss it and handle IP check for GRE/IP6GRE sessions
-		if sessionType == "gre" || sessionType == "ip6gre" {
-			if validateIPAddressIfGiven(endpoint) != nil {
-				return fmt.Errorf("invalid endpoint format (expected valid IP)")
-			}
-			return nil
-		}
 		return fmt.Errorf("invalid endpoint format (expected host:port)")
 	}
 
@@ -575,21 +613,30 @@ func validateSessionInputs(session *BgpSession) error {
 		return err
 	}
 
-	// Validate IP addresses
-	if err := validateIPAddressIfGiven(session.IPv4); err != nil {
-		return err
+	// Validate IP addresses and enforce address family + link-local scope
+	if session.IPv4 != "" {
+		ip := net.ParseIP(session.IPv4)
+		if ip == nil || ip.To4() == nil {
+			return fmt.Errorf("invalid IPv4 address format")
+		}
 	}
-	if err := validateIPAddressIfGiven(session.IPv6); err != nil {
-		return err
+	if session.IPv6 != "" {
+		ip := net.ParseIP(session.IPv6)
+		if ip == nil || ip.To4() != nil {
+			return fmt.Errorf("invalid IPv6 address format")
+		}
+		if ip.IsLinkLocalUnicast() {
+			return fmt.Errorf("IPv6 ULA cannot be a link-local address")
+		}
 	}
-	if session.IPv6 != "" && strings.HasPrefix(strings.ToLower(session.IPv6), "fe80:") {
-		return fmt.Errorf("IPv6 ULA cannot be a link-local address")
-	}
-	if err := validateIPAddressIfGiven(session.IPv6LinkLocal); err != nil {
-		return err
-	}
-	if session.IPv6LinkLocal != "" && !strings.HasPrefix(strings.ToLower(session.IPv6LinkLocal), "fe80:") {
-		return fmt.Errorf("IPv6 link-local address must start with fe80")
+	if session.IPv6LinkLocal != "" {
+		ip := net.ParseIP(session.IPv6LinkLocal)
+		if ip == nil || ip.To4() != nil {
+			return fmt.Errorf("invalid IPv6 link-local address format")
+		}
+		if !ip.IsLinkLocalUnicast() {
+			return fmt.Errorf("IPv6 link-local address must be in fe80::/10")
+		}
 	}
 
 	// Validate endpoint

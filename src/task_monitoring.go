@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -98,9 +99,14 @@ func monitorTrafficRates() {
 			continue
 		}
 
-		// Calculate traffic rates (bytes per second)
-		rxRate := s2.RxBytes - s1.RxBytes
-		txRate := s2.TxBytes - s1.TxBytes
+		// Guard against uint64 underflow if interface was recreated during the sample window
+		var rxRate, txRate uint64
+		if s2.RxBytes >= s1.RxBytes {
+			rxRate = s2.RxBytes - s1.RxBytes
+		}
+		if s2.TxBytes >= s1.TxBytes {
+			txRate = s2.TxBytes - s1.TxBytes
+		}
 
 		// Create or update the traffic rate for this interface
 		rate, exist := localTrafficRate[iface]
@@ -128,6 +134,13 @@ func monitorTrafficRates() {
 			}
 		}
 	}
+
+	// Prune interfaces that no longer exist
+	for iface := range localTrafficRate {
+		if _, ok := stats2[iface]; !ok {
+			delete(localTrafficRate, iface)
+		}
+	}
 }
 
 // readNetStats reads network interface statistics from /proc/net/dev
@@ -148,16 +161,19 @@ func readNetStats() (map[string]NetStat, error) {
 	// Process each line (one per interface)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		fields := strings.Fields(line)
-
-		if len(fields) < 17 {
+		// Split on ":" first because large byte counters or 15-char interface names can touch the colon
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		iface := strings.TrimSpace(parts[0])
+		fields := strings.Fields(parts[1])
+		if iface == "" || len(fields) < 16 {
 			continue
 		}
 
-		// Extract interface name and stats
-		iface := strings.TrimSuffix(fields[0], ":")
-		rxBytes, _ := strconv.ParseUint(fields[1], 10, 64)
-		txBytes, _ := strconv.ParseUint(fields[9], 10, 64)
+		rxBytes, _ := strconv.ParseUint(fields[0], 10, 64)
+		txBytes, _ := strconv.ParseUint(fields[8], 10, 64)
 
 		stats[iface] = NetStat{
 			Name:    iface,
@@ -177,7 +193,11 @@ func readNetStats() (map[string]NetStat, error) {
 func heartbeatTask(ctx context.Context, wg *sync.WaitGroup) {
 	defer wg.Done()
 
-	ticker := time.NewTicker(time.Duration(cfg.PeerAPI.HeartbeatInterval) * time.Second)
+	interval := cfg.PeerAPI.HeartbeatInterval
+	if interval <= 0 {
+		interval = 30
+	}
+	ticker := time.NewTicker(time.Duration(interval) * time.Second)
 	defer ticker.Stop()
 
 	uname := getOsUname()
@@ -253,6 +273,7 @@ func sendHeartbeat(httpClient *http.Client, uname string) {
 		return
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode != 200 {
 		log.Printf("[HeartBeat] Server returned status code: %d\n", resp.StatusCode)

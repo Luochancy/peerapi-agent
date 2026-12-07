@@ -26,23 +26,28 @@ var failedPingCache = make(map[string]time.Time)
 
 // measureRTT tries to use the most recently successful IP protocol first, before falling back to others
 func measureRTT(sessionUUID, ipv4, ipv6, ipv6ll string) int {
-	// Check if we have a preferred protocol for this session
+	// Copy tracker fields under rttMutex.RLock() to prevent data race with updateRTTTracker
 	rttMutex.RLock()
-	tracker, exists := rttTrackers[sessionUUID]
+	var preferredProtocol string
+	var lastRTT int
+	if tracker, exists := rttTrackers[sessionUUID]; exists && tracker != nil {
+		preferredProtocol = tracker.PreferredProtocol
+		lastRTT = tracker.LastRTT
+	}
 	rttMutex.RUnlock()
 
 	// Order of attempts based on previous success
 	var attemptOrder []string
 
-	if exists && tracker.PreferredProtocol != "" {
+	if preferredProtocol != "" {
 		// If we have a recently successful protocol, try it first
 		// Only fall back to other protocols if it fails
-		attemptOrder = []string{tracker.PreferredProtocol}
+		attemptOrder = []string{preferredProtocol}
 		// Only add fallback protocols if the preferred one has been failing recently
-		if tracker.LastRTT == -1 {
+		if lastRTT == -1 {
 			// Add other protocols as fallbacks
 			for _, proto := range []string{"ipv6ll", "ipv6", "ipv4"} {
-				if proto != tracker.PreferredProtocol {
+				if proto != preferredProtocol {
 					attemptOrder = append(attemptOrder, proto)
 				}
 			}
@@ -165,9 +170,9 @@ func pingRTT(ip string) (int, float64) {
 	// Use ICMP ping instead of TCP ping
 	rtt, loss := icmpPingAverage(ip, pingCount, timeout)
 
-	// Update the failed IP cache
+	// Update the failed IP cache (0 ms is a valid sub-millisecond ping; only < 0 indicates failure)
 	rttMutex.Lock()
-	if rtt <= 0 {
+	if rtt < 0 {
 		// Remember this as a failed IP
 		failedPingCache[ip] = time.Now()
 	} else {
@@ -214,7 +219,7 @@ func processBatchRTT(ctx context.Context, sessions []BgpSession) {
 
 	// Create a worker pool with a reasonable number of workers
 	workerCount := min(len(sessions), cfg.Metric.PingWorkerCount)
-	if workerCount == 0 {
+	if workerCount <= 0 {
 		workerCount = min(len(sessions), 8) // Default fallback
 	}
 

@@ -18,14 +18,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log"
 	"math"
-	"os"
-	"path"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
@@ -49,10 +47,10 @@ func calculateEffectiveRTT(tracker *RTTTracker) int {
 		return tracker.LastRTT
 	}
 
-	// Calculate average RTT from successful measurements only
+	// Calculate average RTT from successful measurements only (0 ms is a valid sub-ms ping)
 	var validRTTs []int
 	for _, rtt := range tracker.Metric {
-		if rtt > 0 { // Only include successful pings (positive RTT values)
+		if rtt >= 0 {
 			validRTTs = append(validRTTs, rtt)
 		}
 	}
@@ -201,45 +199,36 @@ func updateFilterParams() {
 // updateBirdConfig updates the BIRD configuration for a specific session
 // with latency community values
 func updateBirdConfig(session *BgpSession, latencyCommunity, ifBwCommunity, ifSecCommunity int) error {
-	// Replace dashes with underscores for file naming consistency
-	sanitizedInterface := strings.ReplaceAll(session.Interface, "-", "_")
-	confPath := path.Join(cfg.Bird.BGPPeerConfDir, sanitizedInterface+".conf")
-	// log.Printf("[FilterParamsUpdater] Updating BIRD config for session %s (interface: %s) with latency community value %d",
-	//	session.UUID, session.Interface, latencyCommunity)
+	confPath := birdPeerConfPath(session)
 
 	birdConfMutex.Lock()
 	defer birdConfMutex.Unlock()
+
+	// Re-verify under sessionMutex that this session is still active (prevents resurrecting deleted configs)
+	sessionMutex.RLock()
+	current, exists := localSessions[session.UUID]
+	sessionMutex.RUnlock()
+	if !exists || (current.Status != PEERING_STATUS_ENABLED && current.Status != PEERING_STATUS_PROBLEM) {
+		return nil
+	}
 
 	// Ensure the template is loaded
 	if cfg.Bird.BGPPeerConfTemplate == nil {
 		return fmt.Errorf("BIRD peer configuration template is not initialized")
 	}
 
-	// Remove existing config file if it exists
-	if err := os.Remove(confPath); err != nil && !os.IsNotExist(err) {
-		log.Printf("[FilterParamsUpdater] Warning: Failed to remove existing BIRD config at %s: %v", confPath, err)
-		// Continue anyway
-	}
-
-	// Create output file
-	outFile, err := os.Create(confPath)
-	if err != nil {
-		return fmt.Errorf("failed to create BIRD config file %s: %v", confPath, err)
-	}
-	defer outFile.Close()
-
-	// Generate base session name
-	// Replace dashes with underscores for BIRD compatibility
-	sessionName := fmt.Sprintf("DN42_%d_%s", session.ASN, sanitizedInterface)
+	sessionName := birdSessionName(session)
 
 	// Check if MP-BGP or extended nexthop is enabled
 	mpBGP := slices.Contains(session.Extensions, "mp-bgp")
 	extendedNexthop := slices.Contains(session.Extensions, "extended-nexthop")
 
+	var rendered bytes.Buffer
+
 	// Generate the configuration based on BGP type
 	if mpBGP {
 		// For MP-BGP, generate a single protocol that handles both IPv4 and IPv6
-		interfaceAddr, err := getNeighborAddress(session)
+		interfaceAddr, neighborFamily, err := getNeighborAddressAndFamily(session)
 		if err != nil {
 			return err
 		}
@@ -247,11 +236,11 @@ func updateBirdConfig(session *BgpSession, latencyCommunity, ifBwCommunity, ifSe
 		filterParamsIPv4 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
 		filterParamsIPv6 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
 
-		sourceAddr := getBirdSourceAddress()
+		sourceAddr := getBirdSourceAddress(session, neighborFamily)
 
 		templateData := BirdTemplateData{
 			SessionName:       sessionName,
-			Interface:         sanitizedInterface,
+			Interface:         session.Interface,
 			InterfaceAddr:     interfaceAddr,
 			SourceAddress:     sourceAddr,
 			ASN:               session.ASN,
@@ -264,27 +253,29 @@ func updateBirdConfig(session *BgpSession, latencyCommunity, ifBwCommunity, ifSe
 			FilterParamsIPv6:  filterParamsIPv6,
 		}
 
-		if err := cfg.Bird.BGPPeerConfTemplate.Execute(outFile, templateData); err != nil {
+		if err := cfg.Bird.BGPPeerConfTemplate.Execute(&rendered, templateData); err != nil {
 			return fmt.Errorf("failed to generate MP-BGP config: %v", err)
 		}
 	} else {
 		// For traditional BGP, generate separate protocols for IPv4 and IPv6
-		// Generate IPv6 config if IPv6 addresses are available
 		if session.IPv6LinkLocal != "" || session.IPv6 != "" {
 			filterParamsIPv4 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
 			filterParamsIPv6 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
 			var interfaceAddr string
+			var neighborFamily string
 			if session.IPv6LinkLocal != "" {
 				interfaceAddr = fmt.Sprintf("%s%%'%s'", session.IPv6LinkLocal, session.Interface)
+				neighborFamily = "ipv6ll"
 			} else if session.IPv6 != "" {
 				interfaceAddr = session.IPv6
+				neighborFamily = "ipv6"
 			}
 
-			sourceAddr := getBirdSourceAddress()
+			sourceAddr := getBirdSourceAddress(session, neighborFamily)
 
 			templateData := BirdTemplateData{
 				SessionName:       sessionName + "_v6",
-				Interface:         sanitizedInterface,
+				Interface:         session.Interface,
 				InterfaceAddr:     interfaceAddr,
 				SourceAddress:     sourceAddr,
 				ASN:               session.ASN,
@@ -297,7 +288,7 @@ func updateBirdConfig(session *BgpSession, latencyCommunity, ifBwCommunity, ifSe
 				FilterParamsIPv6:  filterParamsIPv6,
 			}
 
-			if err := cfg.Bird.BGPPeerConfTemplate.Execute(outFile, templateData); err != nil {
+			if err := cfg.Bird.BGPPeerConfTemplate.Execute(&rendered, templateData); err != nil {
 				return fmt.Errorf("failed to generate IPv6 BGP config: %v", err)
 			}
 		}
@@ -306,11 +297,11 @@ func updateBirdConfig(session *BgpSession, latencyCommunity, ifBwCommunity, ifSe
 		if session.IPv4 != "" {
 			filterParamsIPv4 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
 			filterParamsIPv6 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
-			sourceAddr := getBirdSourceAddress()
+			sourceAddr := getBirdSourceAddress(session, "ipv4")
 
 			templateData := BirdTemplateData{
 				SessionName:       sessionName + "_v4",
-				Interface:         sanitizedInterface,
+				Interface:         session.Interface,
 				InterfaceAddr:     session.IPv4,
 				SourceAddress:     sourceAddr,
 				ASN:               session.ASN,
@@ -323,15 +314,13 @@ func updateBirdConfig(session *BgpSession, latencyCommunity, ifBwCommunity, ifSe
 				FilterParamsIPv6:  filterParamsIPv6,
 			}
 
-			if err := cfg.Bird.BGPPeerConfTemplate.Execute(outFile, templateData); err != nil {
+			if err := cfg.Bird.BGPPeerConfTemplate.Execute(&rendered, templateData); err != nil {
 				return fmt.Errorf("failed to generate IPv4 BGP config: %v", err)
 			}
 		}
 	}
 
-	// log.Printf("[FilterParamsUpdater] Successfully updated BIRD config for session %s with latency community %d",
-	//	session.UUID, latencyCommunity)
-	return nil
+	return writeBirdConfAtomically(confPath, rendered.Bytes())
 }
 
 // reloadBirdConfig reloads the BIRD configuration

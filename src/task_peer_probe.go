@@ -117,7 +117,7 @@ func runPeerProbe(ctx context.Context) {
 		log.Println("[PeerProbe] Previous run still in progress, skipping this interval")
 		return
 	}
-	defer finalizePeerProbeRun(ctx)
+	// Release running flag LAST (LIFO defer order) so finalizePeerProbeRun completes under lock
 	defer peerProbeRunning.Store(false)
 
 	sessions := collectProbeCandidateSessions()
@@ -131,6 +131,8 @@ func runPeerProbe(ctx context.Context) {
 		log.Printf("[PeerProbe] Endpoint configuration error: %v", err)
 		return
 	}
+
+	defer finalizePeerProbeRun(ctx)
 
 	packetBuilder := newProbePacketBuilder(endpoints)
 
@@ -229,30 +231,30 @@ func buildPeerProbeEndpoints() (peerProbeEndpoints, error) {
 	ep.port = cfg.PeerAPI.ProbeServerPort
 
 	if cfg.IP.IPv4 != "" {
-		ip := net.ParseIP(cfg.IP.IPv4)
+		ip := net.ParseIP(stripCIDRSuffix(cfg.IP.IPv4))
 		if ip == nil || ip.To4() == nil {
 			return ep, fmt.Errorf("invalid peerProbe.srcIpv4: %s", cfg.IP.IPv4)
 		}
 		ep.srcIPv4 = ip.To4()
 	}
 	if cfg.IP.IPv6 != "" {
-		ip := net.ParseIP(cfg.IP.IPv6)
-		if ip == nil || ip.To16() == nil {
+		ip := net.ParseIP(stripCIDRSuffix(cfg.IP.IPv6))
+		if ip == nil || ip.To4() != nil {
 			return ep, fmt.Errorf("invalid peerProbe.srcIpv6: %s", cfg.IP.IPv6)
 		}
 		ep.srcIPv6 = ip.To16()
 	}
 
 	if cfg.PeerAPI.ProbeServerIPv4 != "" {
-		ip := net.ParseIP(cfg.PeerAPI.ProbeServerIPv4)
+		ip := net.ParseIP(stripCIDRSuffix(cfg.PeerAPI.ProbeServerIPv4))
 		if ip == nil || ip.To4() == nil {
 			return ep, fmt.Errorf("invalid peerApiCenter.probeServerIPv4: %s", cfg.PeerAPI.ProbeServerIPv4)
 		}
 		ep.serverIPv4 = ip.To4()
 	}
 	if cfg.PeerAPI.ProbeServerIPv6 != "" {
-		ip := net.ParseIP(cfg.PeerAPI.ProbeServerIPv6)
-		if ip == nil || ip.To16() == nil {
+		ip := net.ParseIP(stripCIDRSuffix(cfg.PeerAPI.ProbeServerIPv6))
+		if ip == nil || ip.To4() != nil {
 			return ep, fmt.Errorf("invalid peerApiCenter.probeServerIPv6: %s", cfg.PeerAPI.ProbeServerIPv6)
 		}
 		ep.serverIPv6 = ip.To16()
@@ -406,12 +408,17 @@ func dispatchProbes(ctx context.Context, network string, srcIP, dstIP net.IP, po
 		delay = 100 * time.Millisecond
 	}
 
+	packetCount := cfg.PeerProbe.ProbePacketCount
+	if packetCount <= 0 {
+		packetCount = 5
+	}
+
 	var combined error
-	for i := 0; i < cfg.PeerProbe.ProbePacketCount; i++ {
+	for i := 0; i < packetCount; i++ {
 		if err := sendSingleProbe(ctx, dstIP, port, srcIP, iface, packet); err != nil {
 			combined = errors.Join(combined, err)
 		}
-		if i+1 < cfg.PeerProbe.ProbePacketCount {
+		if i+1 < packetCount {
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():

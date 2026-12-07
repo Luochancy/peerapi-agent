@@ -20,10 +20,8 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net/http"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
@@ -68,9 +66,9 @@ func collectMetrics() {
 		return
 	}
 
-	// Update the local metric map with the latest metrics
+	// Replace localMetrics snapshot so deleted/disabled sessions do not accumulate unboundedly
 	metricMutex.Lock()
-	maps.Copy(localMetrics, newSessionMetrics)
+	localMetrics = newSessionMetrics
 	metricMutex.Unlock()
 
 	// Send metrics to PeerAPI
@@ -156,9 +154,7 @@ func metricWorker(jobs <-chan MetricJob, results chan<- MetricResult, wg *sync.W
 
 // collectSessionMetric collects metrics for a single session by querying BIRD directly
 func collectSessionMetric(session BgpSession, timestamp int64) (SessionMetric, error) {
-	// Replace dashes with underscores for BIRD compatibility
-	sanitizedInterface := strings.ReplaceAll(session.Interface, "-", "_")
-	sessionName := fmt.Sprintf("DN42_%d_%s", session.ASN, sanitizedInterface)
+	sessionName := birdSessionName(&session)
 	mpBGP := slices.Contains(session.Extensions, "mp-bgp")
 
 	var bgpMetrics []BGPMetric
@@ -239,13 +235,11 @@ func sendMetricsToPeerAPI(metrics map[string]SessionMetric) {
 		Timeout: time.Duration(cfg.PeerAPI.RequestTimeout) * time.Second,
 	}
 
-	// Convert metrics map to array
-	sessionMutex.RLock()
+	// Convert metrics map to array (metrics is a function-local map; no global lock needed)
 	metricsArray := make([]SessionMetric, 0, len(metrics))
 	for _, metric := range metrics {
 		metricsArray = append(metricsArray, metric)
 	}
-	sessionMutex.RUnlock()
 
 	// Log the metrics being sent for debugging
 	log.Printf("[Metrics] Sending %d session metrics to PeerAPI...", len(metricsArray))
