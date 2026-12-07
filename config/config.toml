@@ -36,7 +36,7 @@ protocol bgp {{ .SessionName }} from dnpeers {
     {{- end }}
     {{- if .ExtendedNextHopOn }}
     ipv4 { extended next hop on; };
-    {{- end }};
+    {{- end }}
 }
 """
 ipCommandPath = "/usr/sbin/ip"

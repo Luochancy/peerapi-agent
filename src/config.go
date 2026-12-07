@@ -168,38 +168,43 @@ type config struct {
 }
 
 func loadConfig(filename string) (*config, error) {
-	cfg := &config{}
+	// Initialize sane defaults for sections that may live in optional overlay files
+	cfg := &config{
+		Server: serverConfig{
+			ListenerType:    "tcp",
+			Listen:          ":8080",
+			BodyLimit:       1048576,
+			ReadTimeout:     30,
+			WriteTimeout:    70,
+			IdleTimeout:     120,
+			ReadBufferSize:  8192,
+			WriteBufferSize: 8192,
+		},
+		Sysctl: sysctlConfig{
+			CommandPath:        "/usr/sbin/sysctl",
+			IfaceIPForwarding:  true,
+			IfaceIP6Forwarding: true,
+			IfaceIP6AcceptRA:   false,
+			IfaceIP6AutoConfig: false,
+			IfaceRPFilter:      0,
+			IfaceAcceptLocal:   true,
+		},
+	}
 
 	_, err := toml.DecodeFile(filename, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	// Optional overlay files
+	// Optional overlay files: decode directly into cfg so partial overrides preserve defaults
 	base := filepath.Dir(filename)
-	overlays := []struct {
-		file string
-		dest interface{}
-	}{
-		{"server.toml", &cfg.Server},
-		{"sysctl.toml", &cfg.Sysctl},
-	}
-
-	for _, ov := range overlays {
-		ovPath := filepath.Join(base, ov.file)
+	for _, ovFile := range []string{"server.toml", "sysctl.toml"} {
+		ovPath := filepath.Join(base, ovFile)
 		if _, err := os.Stat(ovPath); os.IsNotExist(err) {
 			continue
 		}
-		var wrapper config
-		_, err := toml.DecodeFile(ovPath, &wrapper)
-		if err != nil {
+		if _, err := toml.DecodeFile(ovPath, cfg); err != nil {
 			return nil, err
-		}
-		switch d := ov.dest.(type) {
-		case *serverConfig:
-			*d = wrapper.Server
-		case *sysctlConfig:
-			*d = wrapper.Sysctl
 		}
 	}
 
@@ -280,7 +285,7 @@ debug = false
 listenerType = "tcp"
 listen = ":8080"
 readTimeout = 30
-writeTimeout = 30
+writeTimeout = 70
 idleTimeout = 120
 writeBufferSize = 8192
 readBufferSize = 8192
@@ -356,7 +361,7 @@ protocol bgp {{ .SessionName }} from dnpeers {
     {{- end }}
     {{- if .ExtendedNextHopOn }}
     ipv4 { extended next hop on; };
-    {{- end }};
+    {{- end }}
 }
 """
 ipCommandPath = "/usr/sbin/ip"
