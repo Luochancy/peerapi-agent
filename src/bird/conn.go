@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,9 +34,20 @@ type BirdConn struct {
 // Read reads output from the BIRD socket, removes preceding status numbers,
 // and writes the result to the output buffer.
 func (b *BirdConn) Read(outputBuffer io.Writer) error {
+	_, err := b.ReadWithStatus(outputBuffer)
+	return err
+}
+
+// ReadWithStatus reads output from the BIRD socket and returns the terminal 4-digit BIRD status code.
+func (b *BirdConn) ReadWithStatus(outputBuffer io.Writer) (int, error) {
 	if b == nil || b.conn == nil {
-		return nil
+		return 0, fmt.Errorf("bird connection is nil")
 	}
+
+	if err := b.conn.SetReadDeadline(time.Now().Add(birdControlTimeout)); err != nil {
+		return 0, fmt.Errorf("failed to set bird read deadline: %w", err)
+	}
+	defer b.conn.SetReadDeadline(time.Time{})
 
 	const (
 		StatusSize  = 4
@@ -46,7 +58,7 @@ func (b *BirdConn) Read(outputBuffer io.Writer) error {
 	for {
 		line, err := reader.ReadBytes(NewlineChar)
 		if err != nil {
-			return fmt.Errorf("failed to read bird control socket: %w", err)
+			return 0, fmt.Errorf("failed to read bird control socket: %w", err)
 		}
 
 		lineLen := len(line)
@@ -59,9 +71,10 @@ func (b *BirdConn) Read(outputBuffer io.Writer) error {
 			}
 			// Status indicates no more lines could be read
 			if line[0] == byte('0') || line[0] == byte('8') || line[0] == byte('9') {
-				return nil
+				code, _ := strconv.Atoi(string(line[:StatusSize]))
+				return code, nil
 			}
-		} else if outputBuffer != nil {
+		} else if outputBuffer != nil && lineLen > 1 {
 			// Removes starting space and output
 			outputBuffer.Write(line[1:])
 		}
@@ -76,6 +89,14 @@ func (b *BirdConn) Write(s string) error {
 	if b.conn == nil {
 		return fmt.Errorf("connection is nil")
 	}
+	// Defense in depth: reject control characters that could inject extra BIRD commands or desync framing
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return fmt.Errorf("invalid control characters in BIRD command")
+	}
+	if err := b.conn.SetWriteDeadline(time.Now().Add(birdControlTimeout)); err != nil {
+		return fmt.Errorf("failed to set bird write deadline: %w", err)
+	}
+	defer b.conn.SetWriteDeadline(time.Time{})
 	if _, err := b.conn.Write([]byte(s + "\n")); err != nil {
 		return fmt.Errorf("failed to write command: %w", err)
 	}
