@@ -14,14 +14,20 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/iedon/peerapi-agent/bird"
 )
+
+var lgProtocolNameRe = regexp.MustCompile(`^[a-zA-Z0-9_]+$`)
 
 // Helper functions for HTTP response handling
 func sendJSONResponse(w http.ResponseWriter, statusCode int, message string, data any) {
@@ -100,18 +106,28 @@ func status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Acquire read locks for both session and metric data
+	// Acquire read locks, serialize payload into buffer, then release locks before network I/O
 	sessionMutex.RLock()
 	metricMutex.RLock()
-
-	// Release locks in reverse order of acquisition
-	defer metricMutex.RUnlock()
-	defer sessionMutex.RUnlock()
-
-	sendJSONResponse(w, 0, "OK", map[string]any{
-		"sessions": localSessions,
-		"metrics":  localMetrics,
+	var buf bytes.Buffer
+	encodeErr := json.NewEncoder(&buf).Encode(AgentApiResponse{
+		Code:    0,
+		Message: "OK",
+		Data: map[string]any{
+			"sessions": localSessions,
+			"metrics":  localMetrics,
+		},
 	})
+	metricMutex.RUnlock()
+	sessionMutex.RUnlock()
+
+	if encodeErr != nil {
+		sendJSONResponse(w, http.StatusInternalServerError, "Failed to encode status", nil)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write(buf.Bytes())
 }
 
 func manualSync(w http.ResponseWriter, r *http.Request) {
@@ -158,8 +174,18 @@ func getWireGuardPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequ
 	var port int
 
 	if req.ExistingSessionCount == 0 {
-		// First session for this ASN: use 2 + last 4 digits
-		port = 20000 + int(req.ASN%10000)
+		// First session for this ASN: prefer 2 + last 4 digits, verify availability & reserve to avoid cross-ASN collision
+		candidate := 20000 + int(req.ASN%10000)
+		if tryReservePort("udp", candidate) {
+			port = candidate
+		} else {
+			var err error
+			port, err = getRandomPortInRange("udp", 40000, 49999)
+			if err != nil {
+				sendJSONResponse(w, http.StatusInternalServerError, "Failed to get random port", nil)
+				return
+			}
+		}
 	} else {
 		// Subsequent sessions: use random port in 40000-49999 range
 		var err error
@@ -242,9 +268,10 @@ func getGREPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest, i
 
 // getDirectPassthroughInfo generates passthrough information for direct Ethernet sessions
 func getDirectPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest) {
-	// Direct Ethernet doesn't need a port (no tunnel) — just the ASN and default MTU
+	// Direct Ethernet doesn't need a port (no tunnel) — bind ASN and authoritative physical interface
 	data := map[string]any{
-		"asn": req.ASN,
+		"asn":       req.ASN,
+		"interface": cfg.Direct.DefaultInterface,
 	}
 
 	// Create JWT token
@@ -297,8 +324,8 @@ func lgProtocols(w http.ResponseWriter, r *http.Request) {
 
 // lgProtocolDetail returns detailed info for a single protocol
 func lgProtocolDetail(w http.ResponseWriter, r *http.Request, name string) {
-	// Sanitize name to prevent command injection
-	if strings.ContainsAny(name, ";\n\r\t") {
+	// Strictly validate protocol name to prevent BIRD command injection and wildcard abuse
+	if !lgProtocolNameRe.MatchString(name) {
 		sendJSONResponse(w, http.StatusBadRequest, "Invalid protocol name", nil)
 		return
 	}
@@ -348,10 +375,13 @@ func lgRoutes(w http.ResponseWriter, r *http.Request) {
 
 // lgRoutesForPrefix returns routes for a specific prefix
 func lgRoutesForPrefix(w http.ResponseWriter, r *http.Request, prefix string) {
-	// Validate prefix format (basic check)
-	if !strings.ContainsAny(prefix, "./:") {
-		sendJSONResponse(w, http.StatusBadRequest, "Invalid prefix format", nil)
-		return
+	// Strictly validate prefix as a canonical IP or CIDR to prevent BIRD command injection
+	prefix = strings.TrimSpace(prefix)
+	if net.ParseIP(prefix) == nil {
+		if _, _, err := net.ParseCIDR(prefix); err != nil {
+			sendJSONResponse(w, http.StatusBadRequest, "Invalid prefix format", nil)
+			return
+		}
 	}
 
 	output, err := birdPool.ShowRouteForPrefix(prefix)
@@ -376,14 +406,22 @@ func lgPing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := r.URL.Query().Get("target")
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
 	if target == "" {
 		sendJSONResponse(w, http.StatusBadRequest, "Missing 'target' parameter", nil)
 		return
 	}
 
-	result, err := runPing(target)
+	result, err := runPing(r.Context(), target)
 	if err != nil {
+		if errors.Is(err, errInvalidTarget) {
+			sendJSONResponse(w, http.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		if errors.Is(err, errLGTooBusy) {
+			sendJSONResponse(w, http.StatusServiceUnavailable, err.Error(), nil)
+			return
+		}
 		sendJSONResponse(w, http.StatusInternalServerError, fmt.Sprintf("Ping failed: %v", err), nil)
 		return
 	}
@@ -399,14 +437,22 @@ func lgTraceroute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := r.URL.Query().Get("target")
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
 	if target == "" {
 		sendJSONResponse(w, http.StatusBadRequest, "Missing 'target' parameter", nil)
 		return
 	}
 
-	result, err := runTraceroute(target)
+	result, err := runTraceroute(r.Context(), target)
 	if err != nil {
+		if errors.Is(err, errInvalidTarget) {
+			sendJSONResponse(w, http.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		if errors.Is(err, errLGTooBusy) {
+			sendJSONResponse(w, http.StatusServiceUnavailable, err.Error(), nil)
+			return
+		}
 		sendJSONResponse(w, http.StatusInternalServerError, fmt.Sprintf("Traceroute failed: %v", err), nil)
 		return
 	}

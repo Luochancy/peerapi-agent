@@ -11,12 +11,20 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+)
+
+var (
+	errInvalidTarget = errors.New("invalid target")
+	errLGTooBusy     = errors.New("too many concurrent network tool requests")
+	lgNetSem         = make(chan struct{}, 8)
 )
 
 // PingResult represents the parsed output of a ping command
@@ -45,7 +53,8 @@ type TracerouteResult struct {
 }
 
 var (
-	pingStatsRe = regexp.MustCompile(`(\d+) packets transmitted, (\d+) received, (\d+(?:\.\d+)?)% packet loss`)
+	// Matches both "4 packets transmitted, 4 received, 0% packet loss" and "4 packets transmitted, 0 received, +4 errors, 100% packet loss"
+	pingStatsRe = regexp.MustCompile(`(\d+) packets transmitted, (\d+) received,(?:\s+\+\d+\s+\w+,)?\s+(\d+(?:\.\d+)?)% packet loss`)
 	pingRTTRe   = regexp.MustCompile(`rtt min/avg/max/mdev = (\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)`)
 	// traceroute hop: " 1  10.0.0.1  1.234 ms" or " 1  * * *"
 	traceHopRe  = regexp.MustCompile(`^\s*(\d+)\s+(.+)$`)
@@ -53,48 +62,65 @@ var (
 	traceStarRe = regexp.MustCompile(`^\s*\d+\s+\*`)
 )
 
-// isValidTarget checks that a target string looks like a valid IP or hostname
+// isValidTarget checks that a target string is a valid IP address or RFC-1123 hostname (never a CLI flag)
 func isValidTarget(target string) bool {
 	target = strings.TrimSpace(target)
-	if target == "" {
+	if target == "" || strings.HasPrefix(target, "-") || len(target) > 253 {
 		return false
 	}
-	// reject shell metacharacters
-	if strings.ContainsAny(target, ";&|`$(){}[]<>!\\\"'") {
-		return false
+	if net.ParseIP(target) != nil {
+		return true
 	}
-	// reject whitespace inside
-	if strings.ContainsAny(target, " \t\n\r") {
-		return false
+	return hostnameRegex.MatchString(target)
+}
+
+func acquireLGSlot(ctx context.Context) error {
+	select {
+	case lgNetSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return errLGTooBusy
 	}
-	return true
 }
 
 // runPing executes ping and returns parsed result
-func runPing(target string) (*PingResult, error) {
+func runPing(parentCtx context.Context, target string) (*PingResult, error) {
+	target = strings.TrimSpace(target)
 	if !isValidTarget(target) {
-		return nil, fmt.Errorf("invalid target: %s", target)
+		return nil, fmt.Errorf("%w: %s", errInvalidTarget, target)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := acquireLGSlot(parentCtx); err != nil {
+		return nil, err
+	}
+	defer func() { <-lgNetSem }()
+
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "ping", "-c", "4", "-W", "2", target)
+	pingBin := cfg.Metric.PingCommandPath
+	if pingBin == "" {
+		pingBin = "ping"
+	}
+
+	cmd := exec.CommandContext(ctx, pingBin, "-c", "4", "-W", "2", "--", target)
 	output, err := cmd.CombinedOutput()
-	if err != nil {
-		// ping returns non-zero on any loss — still parse output
-		if _, ok := err.(*exec.ExitError); !ok {
-			return nil, fmt.Errorf("ping failed: %w", err)
-		}
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		return nil, fmt.Errorf("ping failed: %w", err)
 	}
 
 	result := &PingResult{Target: target}
 	out := string(output)
+	matchedStats := false
 
 	if m := pingStatsRe.FindStringSubmatch(out); len(m) > 3 {
 		result.PacketsTx, _ = strconv.Atoi(m[1])
 		result.PacketsRx, _ = strconv.Atoi(m[2])
 		result.LossPct, _ = strconv.ParseFloat(m[3], 64)
+		matchedStats = true
 	}
 
 	if m := pingRTTRe.FindStringSubmatch(out); len(m) > 4 {
@@ -103,28 +129,38 @@ func runPing(target string) (*PingResult, error) {
 		result.MaxRTT, _ = strconv.ParseFloat(m[3], 64)
 	}
 
+	if err != nil && !matchedStats {
+		return nil, fmt.Errorf("ping failed: %s", strings.TrimSpace(out))
+	}
+
 	return result, nil
 }
 
 // runTraceroute executes traceroute and returns parsed result
-func runTraceroute(target string) (*TracerouteResult, error) {
+func runTraceroute(parentCtx context.Context, target string) (*TracerouteResult, error) {
+	target = strings.TrimSpace(target)
 	if !isValidTarget(target) {
-		return nil, fmt.Errorf("invalid target: %s", target)
+		return nil, fmt.Errorf("%w: %s", errInvalidTarget, target)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	if err := acquireLGSlot(parentCtx); err != nil {
+		return nil, err
+	}
+	defer func() { <-lgNetSem }()
+
+	ctx, cancel := context.WithTimeout(parentCtx, 60*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "traceroute", "-n", "-w", "2", "-q", "1", "-m", "30", target)
+	cmd := exec.CommandContext(ctx, "traceroute", "-n", "-w", "2", "-q", "1", "-m", "30", "--", target)
 	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if _, ok := err.(*exec.ExitError); !ok {
-			return nil, fmt.Errorf("traceroute failed: %w", err)
-		}
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		return nil, fmt.Errorf("traceroute failed: %w", err)
 	}
 
 	result := &TracerouteResult{Target: target}
-	lines := strings.Split(string(output), "\n")
+	out := string(output)
+	lines := strings.Split(out, "\n")
 
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -145,19 +181,21 @@ func runTraceroute(target string) (*TracerouteResult, error) {
 		if traceStarRe.MatchString(line) || strings.Contains(rest, "*") {
 			hop.Loss = true
 		} else {
-			// Extract IP and RTT: "10.0.0.1  1.234 ms" -> IP=10.0.0.1, RTT=1.234
+			// Extract IP and RTT: "10.0.0.1  1.234 ms" (handles trailing ICMP flags like !N, !H)
 			parts := strings.Fields(rest)
 			if len(parts) >= 1 && !strings.Contains(parts[0], "*") {
 				hop.IP = parts[0]
 			}
-			if len(parts) >= 2 {
-				if rttMatch := traceRTTRe.FindStringSubmatch(parts[len(parts)-2] + " " + parts[len(parts)-1]); len(rttMatch) > 1 {
-					hop.RTT, _ = strconv.ParseFloat(rttMatch[1], 64)
-				}
+			if rttMatch := traceRTTRe.FindStringSubmatch(rest); len(rttMatch) > 1 {
+				hop.RTT, _ = strconv.ParseFloat(rttMatch[1], 64)
 			}
 		}
 
 		result.Hops = append(result.Hops, hop)
+	}
+
+	if err != nil && len(result.Hops) == 0 {
+		return nil, fmt.Errorf("traceroute failed: %s", strings.TrimSpace(out))
 	}
 
 	return result, nil

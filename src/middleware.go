@@ -64,23 +64,40 @@ func trustedProxyMiddleware(trustedProxies []string) func(http.Handler) http.Han
 // Get real IP address considering trusted proxies
 func getRealIP(r *http.Request, trustedProxies []string) string {
 	remoteAddr := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		remoteAddr = host
+	// Unix domain socket listeners report "@" as RemoteAddr; treat local socket peer as trusted proxy
+	isUnixPeer := remoteAddr == "@" || remoteAddr == ""
+	if !isUnixPeer {
+		if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+			remoteAddr = host
+		}
 	}
 
-	// Check if the request comes from a trusted proxy
-	if isTrustedProxy(remoteAddr, trustedProxies) {
-		// Check X-Forwarded-For header
+	// Check if the request comes from a trusted proxy (or local Unix socket)
+	if isUnixPeer || isTrustedProxy(remoteAddr, trustedProxies) {
+		// Walk X-Forwarded-For from right to left and return the rightmost untrusted IP
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
 			ips := strings.Split(forwarded, ",")
-			if len(ips) > 0 {
-				return strings.TrimSpace(ips[0])
+			for i := len(ips) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(ips[i])
+				if candidate == "" {
+					continue
+				}
+				if !isTrustedProxy(candidate, trustedProxies) {
+					return candidate
+				}
+			}
+			if first := strings.TrimSpace(ips[0]); first != "" {
+				return first
 			}
 		}
 
 		// Check X-Real-IP header
-		if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
-			return strings.TrimSpace(realIP)
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+			return realIP
+		}
+
+		if isUnixPeer {
+			return "127.0.0.1"
 		}
 	}
 
@@ -102,8 +119,8 @@ func isTrustedProxy(ip string, trustedProxies []string) bool {
 				return true
 			}
 		} else {
-			// Direct IP match
-			if ip == trusted {
+			// Direct IP match using parsed IP equality (canonicalizes IPv6)
+			if trustedIP := net.ParseIP(trusted); trustedIP != nil && clientIP.Equal(trustedIP) {
 				return true
 			}
 		}

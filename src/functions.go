@@ -265,6 +265,11 @@ func systemPing(address string, count, timeoutSeconds int) (int, float64, error)
 	return parsePingOutput(string(output))
 }
 
+var (
+	pingPacketLossRegex = regexp.MustCompile(`(\d+(?:\.\d+)?)% packet loss`)
+	pingRTTRegex        = regexp.MustCompile(`rtt min/avg/max/mdev = ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms`)
+)
+
 // parsePingOutput parses the output from the ping command
 func parsePingOutput(output string) (int, float64, error) {
 	// Example output:
@@ -279,22 +284,18 @@ func parsePingOutput(output string) (int, float64, error) {
 	var packetLoss float64 = 1.0 // Default to 100% loss
 	var avgRTT int = -1          // Default to -1 (no RTT)
 
-	// Parse packet loss from statistics line
-	packetLossRegex := regexp.MustCompile(`(\d+)% packet loss`)
-	rttRegex := regexp.MustCompile(`rtt min/avg/max/mdev = ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms`)
-
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 
-		// Parse packet loss
-		if matches := packetLossRegex.FindStringSubmatch(line); len(matches) > 1 {
-			if lossPercent, err := strconv.Atoi(matches[1]); err == nil {
-				packetLoss = float64(lossPercent) / 100.0
+		// Parse packet loss (supports fractional percentages like 33.3333%)
+		if matches := pingPacketLossRegex.FindStringSubmatch(line); len(matches) > 1 {
+			if lossPercent, err := strconv.ParseFloat(matches[1], 64); err == nil {
+				packetLoss = lossPercent / 100.0
 			}
 		}
 
 		// Parse RTT statistics
-		if matches := rttRegex.FindStringSubmatch(line); len(matches) > 2 {
+		if matches := pingRTTRegex.FindStringSubmatch(line); len(matches) > 2 {
 			if avgFloat, err := strconv.ParseFloat(matches[2], 64); err == nil {
 				avgRTT = int(avgFloat) // Convert to milliseconds
 			}
@@ -481,61 +482,68 @@ func getRandomUnusedPort(proto string) (int, error) {
 	return 0, fmt.Errorf("unable to find unused port after %d attempts", maxRetries)
 }
 
+// purgeExpiredReservedPortsLocked removes expired entries from reservedPorts (caller must hold reservedPortsMutex)
+func purgeExpiredReservedPortsLocked(now int64) {
+	for p, exp := range reservedPorts {
+		if now >= exp {
+			delete(reservedPorts, p)
+		}
+	}
+}
+
+// tryReservePort checks whether a specific port is unreserved and bindable, and reserves it for 300s if free.
+func tryReservePort(proto string, port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
+	now := time.Now().Unix()
+
+	reservedPortsMutex.Lock()
+	defer reservedPortsMutex.Unlock()
+
+	purgeExpiredReservedPortsLocked(now)
+	if exp, exists := reservedPorts[port]; exists && now < exp {
+		return false
+	}
+
+	switch proto {
+	case "tcp":
+		addr, err := net.ResolveTCPAddr("tcp", fmt.Sprintf(":%d", port))
+		if err != nil {
+			return false
+		}
+		l, err := net.ListenTCP("tcp", addr)
+		if err != nil {
+			return false
+		}
+		l.Close()
+	case "udp":
+		addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf(":%d", port))
+		if err != nil {
+			return false
+		}
+		c, err := net.ListenUDP("udp", addr)
+		if err != nil {
+			return false
+		}
+		c.Close()
+	default:
+		return false
+	}
+
+	reservedPorts[port] = now + 300
+	return true
+}
+
 // getRandomPortInRange returns a random unused port within the specified range
 func getRandomPortInRange(proto string, minPort, maxPort int) (int, error) {
 	const maxRetries = 20
 
 	for range maxRetries {
-		// Generate random port in range
 		port := minPort + rand.Intn(maxPort-minPort+1)
-
-		// Check if port is already reserved
-		reservedPortsMutex.Lock()
-		if expireTimestamp, exists := reservedPorts[port]; exists {
-			if time.Now().Unix() < expireTimestamp {
-				reservedPortsMutex.Unlock()
-				continue
-			}
+		if tryReservePort(proto, port) {
+			return port, nil
 		}
-
-		// Try to bind to verify port is available
-		var addr net.Addr
-		var err error
-
-		switch proto {
-		case "tcp":
-			addr, err = net.ResolveTCPAddr("tcp", fmt.Sprintf(":%d", port))
-			if err != nil {
-				reservedPortsMutex.Unlock()
-				continue
-			}
-			l, err := net.ListenTCP("tcp", addr.(*net.TCPAddr))
-			if err != nil {
-				reservedPortsMutex.Unlock()
-				continue
-			}
-			l.Close()
-		case "udp":
-			addr, err = net.ResolveUDPAddr("udp", fmt.Sprintf(":%d", port))
-			if err != nil {
-				reservedPortsMutex.Unlock()
-				continue
-			}
-			c, err := net.ListenUDP("udp", addr.(*net.UDPAddr))
-			if err != nil {
-				reservedPortsMutex.Unlock()
-				continue
-			}
-			c.Close()
-		default:
-			reservedPortsMutex.Unlock()
-			return 0, fmt.Errorf("unsupported protocol: %s", proto)
-		}
-
-		// Port is available, reserve it
-		reservedPorts[port] = time.Now().Unix() + 300
-		reservedPortsMutex.Unlock()
-		return port, nil
 	}
 
 	return 0, fmt.Errorf("unable to find unused port in range %d-%d after %d attempts", minPort, maxPort, maxRetries)

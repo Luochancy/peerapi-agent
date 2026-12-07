@@ -20,6 +20,22 @@ import (
 	"strings"
 )
 
+// removeUnixSocketIfExists safely removes an existing Unix domain socket file.
+// It refuses to remove non-socket files or directories.
+func removeUnixSocketIfExists(addr string) error {
+	info, err := os.Lstat(addr)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to remove %s: path exists and is not a Unix socket", addr)
+	}
+	return os.Remove(addr)
+}
+
 // createHTTPListener creates a listener with custom buffer sizes
 // Supports both TCP and Unix socket listeners based on configuration
 func createHTTPListener(listenerType, addr string) (net.Listener, error) {
@@ -28,17 +44,20 @@ func createHTTPListener(listenerType, addr string) (net.Listener, error) {
 
 	// Normalize listener type to lowercase
 	listenerType = strings.ToLower(listenerType)
+	if listenerType == "" {
+		listenerType = "tcp"
+	}
 
 	switch listenerType {
-	case "tcp", "":
+	case "tcp":
 		// Default to TCP if not specified or explicitly set to tcp
 		listener, err = net.Listen("tcp", addr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create TCP listener on %s: %w", addr, err)
 		}
 	case "unix":
-		// For Unix socket, remove the socket file if it exists
-		if err := os.RemoveAll(addr); err != nil {
+		// For Unix socket, safely remove the stale socket file if it exists
+		if err := removeUnixSocketIfExists(addr); err != nil {
 			return nil, fmt.Errorf("failed to remove existing socket file %s: %w", addr, err)
 		}
 
@@ -47,8 +66,8 @@ func createHTTPListener(listenerType, addr string) (net.Listener, error) {
 			return nil, fmt.Errorf("failed to create Unix socket listener on %s: %w", addr, err)
 		}
 
-		// Set appropriate permissions for the socket file
-		if err := os.Chmod(addr, 0666); err != nil {
+		// Set owner/group read-write permissions (avoid world-writable 0666)
+		if err := os.Chmod(addr, 0660); err != nil {
 			listener.Close()
 			return nil, fmt.Errorf("failed to set permissions on socket file %s: %w", addr, err)
 		}

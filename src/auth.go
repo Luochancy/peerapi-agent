@@ -14,7 +14,6 @@
 package main
 
 import (
-	"crypto/subtle"
 	"errors"
 	"net/http"
 	"strings"
@@ -23,26 +22,34 @@ import (
 )
 
 const (
-	bearerScheme = "Bearer\x20"
+	bearerScheme  = "Bearer\x20"
+	maxBcryptCost = 14
 )
 
 // verifyBearerToken verifies if the request has a valid bearer token
-// The token should be a bcrypt hash of agentSecret+routerUuid
-func verifyBearerToken(r *http.Request, token string) bool {
+// The token must be a bcrypt hash of agentSecret+routerUuid
+func verifyBearerToken(r *http.Request) bool {
+	if cfg.PeerAPI.AgentSecret == "" || cfg.PeerAPI.RouterUUID == "" {
+		return false
+	}
+
 	authHeader := r.Header.Get("Authorization")
 	if !strings.HasPrefix(authHeader, bearerScheme) {
 		return false
 	}
 
 	tokenStr := authHeader[len(bearerScheme):]
-
-	// Check if it's our own token going outbound
-	if subtle.ConstantTimeCompare([]byte(tokenStr), []byte(token)) == 1 {
-		return true
+	if tokenStr == "" {
+		return false
 	}
 
-	// Otherwise verify the inbound bcrypt hash
-	err := bcrypt.CompareHashAndPassword([]byte(tokenStr), []byte(cfg.PeerAPI.AgentSecret+cfg.PeerAPI.RouterUUID))
+	// Reject malformed hashes or abusive cost factors before running bcrypt
+	cost, err := bcrypt.Cost([]byte(tokenStr))
+	if err != nil || cost > maxBcryptCost {
+		return false
+	}
+
+	err = bcrypt.CompareHashAndPassword([]byte(tokenStr), []byte(cfg.PeerAPI.AgentSecret+cfg.PeerAPI.RouterUUID))
 	return err == nil
 }
 
@@ -63,7 +70,7 @@ func generateToken() (string, error) {
 // withAuth wraps handlers with bearer token authentication
 func withAuth(handler func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !verifyBearerToken(r, cfg.PeerAPI.Secret) {
+		if !verifyBearerToken(r) {
 			sendJSONResponse(w, http.StatusUnauthorized, "Unauthorized", nil)
 			return
 		}

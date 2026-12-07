@@ -96,8 +96,13 @@ func main() {
 			log.Fatalf("Failed to load MaxMind GeoLiteCountry MMDB: %v\n", err)
 		}
 		geoDB = db
-		// Ensure cleanup of the database
-		defer geoDB.Close()
+		// Ensure cleanup of the database if main exits before cleanupResources
+		defer func() {
+			if geoDB != nil {
+				geoDB.Close()
+				geoDB = nil
+			}
+		}()
 	}
 
 	// Initialize managers
@@ -106,7 +111,12 @@ func main() {
 		log.Fatalf("Failed to initialize bird connection pool: %v\n", err)
 	}
 	log.Printf("BIRD connection pool initialized")
-	defer birdPool.Close() // Ensure bird pool is closed on exit
+	defer func() {
+		if birdPool != nil {
+			birdPool.Close()
+			birdPool = nil
+		}
+	}() // Ensure bird pool is closed on exit
 
 	// Set up HTTP server with router and middleware
 	handler := initRouter(http.NewServeMux())
@@ -245,7 +255,7 @@ func cleanupResources() {
 	// Clean up Unix socket file if it was used
 	if strings.ToLower(cfg.Server.ListenerType) == "unix" && cfg.Server.Listen != "" {
 		log.Printf("Removing Unix socket file: %s", cfg.Server.Listen)
-		if err := os.RemoveAll(cfg.Server.Listen); err != nil {
+		if err := removeUnixSocketIfExists(cfg.Server.Listen); err != nil {
 			log.Printf("Warning: Failed to remove Unix socket file %s: %v", cfg.Server.Listen, err)
 		}
 	}
@@ -254,12 +264,14 @@ func cleanupResources() {
 	if geoDB != nil {
 		log.Println("Closing GeoIP database...")
 		geoDB.Close()
+		geoDB = nil
 	}
 
 	// Close the Bird connection pool
 	if birdPool != nil {
 		log.Println("Closing Bird connection pool...")
 		birdPool.Close()
+		birdPool = nil
 	}
 
 	// Clear global data structures
