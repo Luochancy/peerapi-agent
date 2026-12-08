@@ -655,9 +655,8 @@ func validateSessionInputs(session *BgpSession) error {
 		// GRE/IP6GRE/direct sessions do not require credentials, so we skip validation
 	default:
 		if isIXType(session.Type) {
-			if _, ok := findIXConfig(session.Type); !ok {
-				return fmt.Errorf("IX %q is not configured on this agent", session.Type)
-			}
+			// Syntax is valid; missing [[ix]] config is handled during configureIXInterface
+			// as recoverable PROBLEM rather than irreversible TEARDOWN.
 		} else {
 			return fmt.Errorf("unsupported session type")
 		}

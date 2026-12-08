@@ -66,19 +66,7 @@ func birdPeerConfPath(session *BgpSession) string {
 func getSessionLocalIPs(session *BgpSession) (string, string, string) {
 	if session != nil {
 		if ixCfg, ok := findIXConfig(session.Type); ok {
-			v4, v6, v6ll := ixCfg.LocalIPv4, ixCfg.LocalIPv6, ixCfg.LocalIPv6LinkLocal
-			if ixCfg.ManagePeerIP {
-				if v4 == "" {
-					v4 = cfg.IP.IPv4
-				}
-				if v6 == "" {
-					v6 = cfg.IP.IPv6
-				}
-				if v6ll == "" {
-					v6ll = cfg.IP.IPv6LinkLocal
-				}
-			}
-			return v4, v6, v6ll
+			return resolveIXLocalIPs(ixCfg)
 		}
 		if session.Type == "direct" {
 			v4 := cfg.Direct.LocalIPv4
@@ -403,14 +391,14 @@ func configureIXInterface(ctx context.Context, session *BgpSession) error {
 		return fmt.Errorf("IX interface %s does not exist — the IX interface must be pre-configured", session.Interface)
 	}
 
-	// Validate peer IPs against IX peering LAN subnets (or standard IP rules)
-	if err := validateIXPeerIP(session.IPv4, ixCfg.LocalIPv4, ixCfg.Subnet4, "IPv4"); err != nil {
+	// Validate peer IPs against IX peering LAN subnets and configured address families
+	if err := validateIXPeerIP(session.IPv4, ixCfg.LocalIPv4, ixCfg.Subnet4, "IPv4", ixCfg.ManagePeerIP); err != nil {
 		return err
 	}
-	if err := validateIXPeerIP(session.IPv6, ixCfg.LocalIPv6, ixCfg.Subnet6, "IPv6"); err != nil {
+	if err := validateIXPeerIP(session.IPv6, ixCfg.LocalIPv6, ixCfg.Subnet6, "IPv6", ixCfg.ManagePeerIP); err != nil {
 		return err
 	}
-	if err := validateIXPeerIP(session.IPv6LinkLocal, ixCfg.LocalIPv6LinkLocal, "", "IPv6 Link Local"); err != nil {
+	if err := validateIXPeerIP(session.IPv6LinkLocal, ixCfg.LocalIPv6LinkLocal, "", "IPv6 Link Local", ixCfg.ManagePeerIP); err != nil {
 		return err
 	}
 
@@ -967,6 +955,11 @@ func removePeerProbeIPv6Route(session *BgpSession) error {
 
 func shouldManagePeerProbeRoute(session *BgpSession) bool {
 	if session == nil || !cfg.PeerProbe.Enabled {
+		return false
+	}
+	// Shared multi-peer L2 interfaces (direct / IX) cannot install per-peer routes
+	// to the same probe prefix on one dev without routing collisions across peers.
+	if isSharedPhysicalType(session.Type) {
 		return false
 	}
 	_, rawLocalIPv6, _ := getSessionLocalIPs(session)

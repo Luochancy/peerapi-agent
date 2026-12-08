@@ -10,6 +10,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -20,6 +21,7 @@ func TestExtractAndFindIXConfig(t *testing.T) {
 
 	c := &config{
 		Direct: directConfig{
+			DefaultInterface:               "eth0",
 			DN42BandwidthCommunity:         25,
 			DN42InterfaceSecurityCommunity: 34,
 		},
@@ -86,45 +88,138 @@ func TestExtractAndFindIXConfig(t *testing.T) {
 		t.Fatalf("unexpected IX communities: bw=%d sec=%d", bw, sec)
 	}
 
-	// Unconfigured IX should fail input validation
-	badSession := *session
-	badSession.Type = "ix:nonexistent"
-	if err := validateSessionInputs(&badSession); err == nil {
-		t.Fatalf("expected unconfigured IX to fail validateSessionInputs")
+	// Missing [[ix]] config should NOT fail validateSessionInputs (avoid irreversible TEARDOWN);
+	// instead configureIXInterface handles it as recoverable PROBLEM.
+	missingCfgSession := *session
+	missingCfgSession.Type = "ix:nonexistent"
+	if err := validateSessionInputs(&missingCfgSession); err != nil {
+		t.Fatalf("expected syntactically valid ix:<id> to pass validateSessionInputs (recoverable PROBLEM), got: %v", err)
+	}
+	badSyntaxSession := *session
+	badSyntaxSession.Type = "ix:bad/id"
+	if err := validateSessionInputs(&badSyntaxSession); err == nil {
+		t.Fatalf("expected invalid IX syntax to fail validateSessionInputs")
+	}
+
+	// PeerProbe route management must skip shared L2 IX/direct interfaces
+	cfg.PeerProbe.Enabled = true
+	cfg.PeerAPI.ProbeServerIPv6 = "fd42::99"
+	if shouldManagePeerProbeRoute(session) {
+		t.Fatalf("expected shouldManagePeerProbeRoute to be false for shared IX session")
+	}
+	directSession := *session
+	directSession.Type = "direct"
+	if shouldManagePeerProbeRoute(&directSession) {
+		t.Fatalf("expected shouldManagePeerProbeRoute to be false for direct session")
+	}
+}
+
+func TestGetIXSummaryListEncodesEmptyArray(t *testing.T) {
+	origCfg := cfg
+	defer func() { cfg = origCfg }()
+
+	cfg = &config{}
+	list := getIXSummaryList()
+	if list == nil {
+		t.Fatalf("expected non-nil empty slice when no IX configured")
+	}
+	encoded, err := json.Marshal(list)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if string(encoded) != "[]" {
+		t.Fatalf("expected [], got %s", string(encoded))
 	}
 }
 
 func TestValidateIXPeerIP(t *testing.T) {
-	if err := validateIXPeerIP("172.23.10.5", "172.23.10.1", "172.23.10.0/24", "IPv4"); err != nil {
+	if err := validateIXPeerIP("172.23.10.5", "172.23.10.1", "172.23.10.0/24", "IPv4", false); err != nil {
 		t.Fatalf("valid peer IP inside IX subnet rejected: %v", err)
 	}
-	if err := validateIXPeerIP("172.23.10.1", "172.23.10.1/24", "172.23.10.0/24", "IPv4"); err == nil {
+	if err := validateIXPeerIP("172.23.10.1", "172.23.10.1/24", "172.23.10.0/24", "IPv4", false); err == nil {
 		t.Fatalf("peer IP matching local IX IP should be rejected")
 	}
-	if err := validateIXPeerIP("172.23.99.5", "172.23.10.1", "172.23.10.0/24", "IPv4"); err == nil {
+	if err := validateIXPeerIP("172.23.99.5", "172.23.10.1", "172.23.10.0/24", "IPv4", false); err == nil {
 		t.Fatalf("peer IP outside IX subnet should be rejected")
 	}
-	if err := validateIXPeerIP("fd42:10::5", "fd42:10::1", "fd42:10::/64", "IPv6"); err != nil {
+	if err := validateIXPeerIP("fd42:10::5", "fd42:10::1", "fd42:10::/64", "IPv6", false); err != nil {
 		t.Fatalf("valid IPv6 peer IP inside IX subnet rejected: %v", err)
+	}
+	// Family with no local IP configured must be rejected when managePeerIP=false
+	if err := validateIXPeerIP("fe80::2", "", "", "IPv6 Link Local", false); err == nil {
+		t.Fatalf("peer IPv6 link-local should be rejected when IX has no localIPv6LinkLocal")
+	}
+	if err := validateIXPeerIP("172.23.10.5", "", "", "IPv4", false); err == nil {
+		t.Fatalf("peer IPv4 should be rejected on IPv6-only IX when managePeerIP=false")
 	}
 }
 
 func TestNormalizeIXConfigsRejectsInvalid(t *testing.T) {
 	dup := &config{
 		IX: []ixConfig{
-			{ID: "ix1", Interface: "eth1"},
-			{ID: "ix1", Interface: "eth2"},
+			{ID: "ix1", Interface: "eth1", LocalIPv4: "172.23.1.1"},
+			{ID: "ix1", Interface: "eth2", LocalIPv4: "172.23.2.1"},
 		},
 	}
 	if err := normalizeAndValidateIXConfigs(dup); err == nil {
 		t.Fatalf("expected duplicate IX id to fail")
 	}
+	dupIface := &config{
+		IX: []ixConfig{
+			{ID: "ix1", Interface: "eth1", LocalIPv4: "172.23.1.1"},
+			{ID: "ix2", Interface: "eth1", LocalIPv4: "172.23.2.1"},
+		},
+	}
+	if err := normalizeAndValidateIXConfigs(dupIface); err == nil {
+		t.Fatalf("expected duplicate IX interface to fail")
+	}
+	directConflict := &config{
+		Direct: directConfig{DefaultInterface: "eth1"},
+		IX: []ixConfig{
+			{ID: "ix1", Interface: "eth1", LocalIPv4: "172.23.1.1"},
+		},
+	}
+	if err := normalizeAndValidateIXConfigs(directConflict); err == nil {
+		t.Fatalf("expected IX interface conflicting with [direct].defaultInterface to fail")
+	}
+	noLocalIP := &config{
+		IX: []ixConfig{
+			{ID: "ix1", Interface: "eth1"},
+		},
+	}
+	if err := normalizeAndValidateIXConfigs(noLocalIP); err == nil {
+		t.Fatalf("expected IX with no local IPs and managePeerIP=false to fail")
+	}
 	badSubnet := &config{
 		IX: []ixConfig{
-			{ID: "ix1", Interface: "eth1", Subnet4: "fd42::/64"},
+			{ID: "ix1", Interface: "eth1", LocalIPv4: "172.23.1.1", Subnet4: "fd42::/64"},
 		},
 	}
 	if err := normalizeAndValidateIXConfigs(badSubnet); err == nil {
 		t.Fatalf("expected IPv6 CIDR in subnet4 to fail")
+	}
+	localOutsideSubnet := &config{
+		IX: []ixConfig{
+			{ID: "ix1", Interface: "eth1", LocalIPv4: "172.23.99.1", Subnet4: "172.23.1.0/24"},
+		},
+	}
+	if err := normalizeAndValidateIXConfigs(localOutsideSubnet); err == nil {
+		t.Fatalf("expected localIPv4 outside subnet4 to fail")
+	}
+	badMTU := &config{
+		IX: []ixConfig{
+			{ID: "ix1", Interface: "eth1", LocalIPv4: "172.23.1.1", DefaultMTU: 500},
+		},
+	}
+	if err := normalizeAndValidateIXConfigs(badMTU); err == nil {
+		t.Fatalf("expected out-of-range defaultMTU to fail")
+	}
+	badLinkLocal := &config{
+		IX: []ixConfig{
+			{ID: "ix1", Interface: "eth1", LocalIPv6LinkLocal: "fd42::1"},
+		},
+	}
+	if err := normalizeAndValidateIXConfigs(badLinkLocal); err == nil {
+		t.Fatalf("expected non-fe80 localIPv6LinkLocal to fail")
 	}
 }

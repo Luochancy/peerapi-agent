@@ -211,6 +211,11 @@ func collectProbeCandidateSessions() []BgpSession {
 
 	sessions := make([]BgpSession, 0, len(localSessions))
 	for _, s := range localSessions {
+		// SO_BINDTODEVICE peer probing only applies to point-to-point tunnel interfaces;
+		// shared L2 interfaces (direct / IX) cannot select a per-peer L2 next-hop via dev binding.
+		if isSharedPhysicalType(s.Type) {
+			continue
+		}
 		if s.Status == PEERING_STATUS_ENABLED || s.Status == PEERING_STATUS_PROBLEM {
 			sessions = append(sessions, s)
 		}
@@ -267,33 +272,51 @@ func buildPeerProbeEndpoints() (peerProbeEndpoints, error) {
 	return ep, nil
 }
 
+func resolveSessionProbeSrcIPs(session BgpSession, ep peerProbeEndpoints) (net.IP, net.IP) {
+	srcV4, srcV6 := ep.srcIPv4, ep.srcIPv6
+	localV4, localV6, _ := getSessionLocalIPs(&session)
+	if cleanV4 := stripCIDRSuffix(localV4); cleanV4 != "" {
+		if ip := net.ParseIP(cleanV4); ip != nil && ip.To4() != nil {
+			srcV4 = ip.To4()
+		}
+	}
+	if cleanV6 := stripCIDRSuffix(localV6); cleanV6 != "" {
+		if ip := net.ParseIP(cleanV6); ip != nil && ip.To4() == nil {
+			srcV6 = ip.To16()
+		}
+	}
+	return srcV4, srcV6
+}
+
 func probeSession(ctx context.Context, session BgpSession, ep peerProbeEndpoints, packet []byte) error {
 	needsV4, needsV6 := determineProbeFamilies(session)
 	if !needsV4 && !needsV6 {
 		return nil
 	}
 
+	srcV4, srcV6 := resolveSessionProbeSrcIPs(session, ep)
+
 	var combined error
 	if needsV4 {
 		switch {
-		case ep.srcIPv4 == nil:
+		case srcV4 == nil:
 			combined = errors.Join(combined, errors.New("IPv4 probe requested but srcIpv4 is not configured"))
 		case ep.serverIPv4 == nil:
 			combined = errors.Join(combined, errors.New("IPv4 probe requested but probeServerIPv4 is not configured"))
 		default:
-			err := dispatchProbes(ctx, "udp4", ep.srcIPv4, ep.serverIPv4, ep.port, session.Interface, packet)
+			err := dispatchProbes(ctx, "udp4", srcV4, ep.serverIPv4, ep.port, session.Interface, packet)
 			combined = errors.Join(combined, err)
 		}
 	}
 
 	if needsV6 {
 		switch {
-		case ep.srcIPv6 == nil:
+		case srcV6 == nil:
 			combined = errors.Join(combined, errors.New("IPv6 probe requested but srcIpv6 is not configured"))
 		case ep.serverIPv6 == nil:
 			combined = errors.Join(combined, errors.New("IPv6 probe requested but probeServerIPv6 is not configured"))
 		default:
-			err := dispatchProbes(ctx, "udp6", ep.srcIPv6, ep.serverIPv6, ep.port, session.Interface, packet)
+			err := dispatchProbes(ctx, "udp6", srcV6, ep.serverIPv6, ep.port, session.Interface, packet)
 			combined = errors.Join(combined, err)
 		}
 	}
@@ -312,13 +335,15 @@ type probePacketBuilder func(session BgpSession) ([]byte, error)
 
 func newProbePacketBuilder(ep peerProbeEndpoints) probePacketBuilder {
 	bannerBytes := append([]byte(cfg.PeerProbe.ProbePacketBanner), 0)
-	ipv4LE := encodeIPv4LittleEndian(ep.srcIPv4)
-	ipv6LE := encodeIPv6LittleEndian(ep.srcIPv6)
 
 	return func(session BgpSession) ([]byte, error) {
 		if peerProbeAEAD == nil {
 			return nil, errors.New("peer probe encryption key is not initialized")
 		}
+
+		srcV4, srcV6 := resolveSessionProbeSrcIPs(session, ep)
+		ipv4LE := encodeIPv4LittleEndian(srcV4)
+		ipv6LE := encodeIPv6LittleEndian(srcV6)
 
 		payload := &bytes.Buffer{}
 		timestamp := uint64(time.Now().UTC().Unix())

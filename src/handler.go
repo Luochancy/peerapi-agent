@@ -321,18 +321,21 @@ func getIXPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest) {
 		return
 	}
 
+	v4, v6, v6ll := resolveIXLocalIPs(ixCfg)
+
 	sendJSONResponse(w, 0, "OK", map[string]any{
 		"passthrough": tokenString,
 		"directLocalIps": map[string]any{
-			"ipv4":             ixCfg.LocalIPv4,
-			"ipv6":             ixCfg.LocalIPv6,
-			"ipv6LinkLocal":    ixCfg.LocalIPv6LinkLocal,
+			"ipv4":             v4,
+			"ipv6":             v6,
+			"ipv6LinkLocal":    v6ll,
 			"defaultMTU":       ixCfg.DefaultMTU,
 			"defaultInterface": ixCfg.Interface,
 			"ixId":             ixCfg.ID,
 			"ixName":           ixCfg.Name,
 			"subnet4":          ixCfg.Subnet4,
 			"subnet6":          ixCfg.Subnet6,
+			"managePeerIP":     ixCfg.ManagePeerIP,
 			"note":             ixCfg.Note,
 		},
 	})

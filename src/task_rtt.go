@@ -25,7 +25,7 @@ import (
 var failedPingCache = make(map[string]time.Time)
 
 // measureRTT tries to use the most recently successful IP protocol first, before falling back to others
-func measureRTT(sessionUUID, ipv4, ipv6, ipv6ll string) int {
+func measureRTT(sessionUUID, ipv4, ipv6, ipv6ll, bindIface string) int {
 	// Copy tracker fields under rttMutex.RLock() to prevent data race with updateRTTTracker
 	rttMutex.RLock()
 	var preferredProtocol string
@@ -62,7 +62,7 @@ func measureRTT(sessionUUID, ipv4, ipv6, ipv6ll string) int {
 		switch proto {
 		case "ipv6ll":
 			if ipv6ll != "" {
-				rtt, loss := pingRTT(ipv6ll)
+				rtt, loss := pingRTT(ipv6ll, "")
 				if rtt != -1 {
 					updateRTTTracker(sessionUUID, "ipv6ll", rtt, loss)
 					return rtt
@@ -70,7 +70,7 @@ func measureRTT(sessionUUID, ipv4, ipv6, ipv6ll string) int {
 			}
 		case "ipv6":
 			if ipv6 != "" {
-				rtt, loss := pingRTT(ipv6)
+				rtt, loss := pingRTT(ipv6, bindIface)
 				if rtt != -1 {
 					updateRTTTracker(sessionUUID, "ipv6", rtt, loss)
 					return rtt
@@ -78,7 +78,7 @@ func measureRTT(sessionUUID, ipv4, ipv6, ipv6ll string) int {
 			}
 		case "ipv4":
 			if ipv4 != "" {
-				rtt, loss := pingRTT(ipv4)
+				rtt, loss := pingRTT(ipv4, bindIface)
 				if rtt != -1 {
 					updateRTTTracker(sessionUUID, "ipv4", rtt, loss)
 					return rtt
@@ -153,10 +153,15 @@ func calculateAvgLossRate(metrics []float64) float64 {
 }
 
 // pingRTT performs actual implementation of ping RTT measurement using ICMP ping
-func pingRTT(ip string) (int, float64) {
+func pingRTT(ip, bindIface string) (int, float64) {
+	cacheKey := ip
+	if bindIface != "" {
+		cacheKey = bindIface + "|" + ip
+	}
+
 	// Track recently failed destinations to use shorter timeouts
 	rttMutex.RLock()
-	lastKnownFailedIP, exists := failedPingCache[ip]
+	lastKnownFailedIP, exists := failedPingCache[cacheKey]
 	rttMutex.RUnlock()
 
 	// If this IP has failed recently, force using a shorter timeout for the next attempt
@@ -168,16 +173,16 @@ func pingRTT(ip string) (int, float64) {
 	}
 
 	// Use ICMP ping instead of TCP ping
-	rtt, loss := icmpPingAverage(ip, pingCount, timeout)
+	rtt, loss := icmpPingAverage(ip, bindIface, pingCount, timeout)
 
 	// Update the failed IP cache (0 ms is a valid sub-millisecond ping; only < 0 indicates failure)
 	rttMutex.Lock()
 	if rtt < 0 {
 		// Remember this as a failed IP
-		failedPingCache[ip] = time.Now()
+		failedPingCache[cacheKey] = time.Now()
 	} else {
 		// Remove from failed cache if it succeeds
-		delete(failedPingCache, ip)
+		delete(failedPingCache, cacheKey)
 	}
 	rttMutex.Unlock()
 
@@ -273,12 +278,19 @@ func rttWorker(ctx context.Context, jobs <-chan BgpSession, results chan<- struc
 				ipv6LinkLocal = fmt.Sprintf("%s%%%s", session.IPv6LinkLocal, session.Interface)
 			}
 
+			// Bind ping to the shared physical/IX interface so ICMP originates from the peering LAN
+			bindIface := ""
+			if isSharedPhysicalType(session.Type) && session.Interface != "" {
+				bindIface = session.Interface
+			}
+
 			// Perform RTT measurement
 			measureRTT(
 				session.UUID,
 				session.IPv4,
 				session.IPv6,
 				ipv6LinkLocal,
+				bindIface,
 			)
 
 			// Signal that this job is done

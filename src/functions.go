@@ -210,9 +210,9 @@ func interfaceExists(iface string) (exist bool, err error) {
 	return false, nil
 }
 
-func icmpPingAverage(address string, tries, timeoutSeconds int) (int, float64) {
+func icmpPingAverage(address, bindIface string, tries, timeoutSeconds int) (int, float64) {
 	// Use system native ping command
-	rtt, loss, err := systemPing(address, tries, timeoutSeconds)
+	rtt, loss, err := systemPing(address, bindIface, tries, timeoutSeconds)
 	if err != nil {
 		return -1, 1.0
 	}
@@ -220,7 +220,7 @@ func icmpPingAverage(address string, tries, timeoutSeconds int) (int, float64) {
 }
 
 // systemPing executes the system(Linux iputils-ping) native ping command and parses the result
-func systemPing(address string, count, timeoutSeconds int) (int, float64, error) {
+func systemPing(address, bindIface string, count, timeoutSeconds int) (int, float64, error) {
 	// Determine if we're dealing with IPv6
 	isIPv6 := strings.Contains(address, ":") || strings.Contains(address, "%")
 
@@ -230,6 +230,9 @@ func systemPing(address string, count, timeoutSeconds int) (int, float64, error)
 		args = append(args, "-6") // Force IPv6
 	} else {
 		args = append(args, "-4") // Force IPv4
+	}
+	if bindIface != "" && !strings.Contains(address, "%") {
+		args = append(args, "-I", bindIface)
 	}
 
 	// Add common arguments
