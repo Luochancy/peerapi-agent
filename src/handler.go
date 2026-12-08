@@ -68,6 +68,7 @@ func initRouter(mux *http.ServeMux) http.Handler {
 	mux.HandleFunc("/status", withAuth(status))
 	mux.HandleFunc("/sync", withAuth(manualSync))
 	mux.HandleFunc("/info", withAuth(nodePassthroughInfo))
+	mux.HandleFunc("/update", withAuth(remoteUpdate))
 
 	// Looking Glass routes (Go 1.22+ path parameters) — public, no auth (API layer handles permissions)
 	mux.HandleFunc("GET /lg/protocols", lgProtocols)
@@ -165,6 +166,10 @@ func nodePassthroughInfo(w http.ResponseWriter, r *http.Request) {
 	case "direct":
 		getDirectPassthroughInfo(w, &req)
 	default:
+		if isIXType(req.Data.LinkType) {
+			getIXPassthroughInfo(w, &req)
+			return
+		}
 		sendJSONResponse(w, http.StatusBadRequest, "Link(Interface) type not supported", nil)
 	}
 }
@@ -286,11 +291,49 @@ func getDirectPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest
 	sendJSONResponse(w, 0, "OK", map[string]any{
 		"passthrough": tokenString,
 		"directLocalIps": map[string]any{
-			"ipv4":            cfg.Direct.LocalIPv4,
-			"ipv6":            cfg.Direct.LocalIPv6,
-			"ipv6LinkLocal":   cfg.Direct.LocalIPv6LinkLocal,
-			"defaultMTU":      cfg.Direct.DefaultMTU,
+			"ipv4":             cfg.Direct.LocalIPv4,
+			"ipv6":             cfg.Direct.LocalIPv6,
+			"ipv6LinkLocal":    cfg.Direct.LocalIPv6LinkLocal,
+			"defaultMTU":       cfg.Direct.DefaultMTU,
 			"defaultInterface": cfg.Direct.DefaultInterface,
+		},
+	})
+}
+
+// getIXPassthroughInfo generates passthrough information for a configured IX peering interface
+func getIXPassthroughInfo(w http.ResponseWriter, req *NodePassthroughRequest) {
+	ixCfg, ok := findIXConfig(req.Data.LinkType)
+	if !ok || ixCfg.Interface == "" {
+		sendJSONResponse(w, http.StatusBadRequest, "IX interface not configured on this node", nil)
+		return
+	}
+
+	data := map[string]any{
+		"asn":       req.ASN,
+		"interface": ixCfg.Interface,
+		"ixId":      ixCfg.ID,
+	}
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims(data))
+	tokenString, err := token.SignedString([]byte(cfg.PeerAPI.SessionPassthroughJwtSecert))
+	if err != nil {
+		sendJSONResponse(w, http.StatusInternalServerError, "Failed to create token", nil)
+		return
+	}
+
+	sendJSONResponse(w, 0, "OK", map[string]any{
+		"passthrough": tokenString,
+		"directLocalIps": map[string]any{
+			"ipv4":             ixCfg.LocalIPv4,
+			"ipv6":             ixCfg.LocalIPv6,
+			"ipv6LinkLocal":    ixCfg.LocalIPv6LinkLocal,
+			"defaultMTU":       ixCfg.DefaultMTU,
+			"defaultInterface": ixCfg.Interface,
+			"ixId":             ixCfg.ID,
+			"ixName":           ixCfg.Name,
+			"subnet4":          ixCfg.Subnet4,
+			"subnet6":          ixCfg.Subnet6,
+			"note":             ixCfg.Note,
 		},
 	})
 }

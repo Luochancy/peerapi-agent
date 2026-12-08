@@ -40,7 +40,12 @@ jobs:
 
       - name: Build binaries
         working-directory: ./src
-        run: GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -o peerapi-agent_${{ matrix.goos }}_${{ matrix.goarch }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build \
+            -ldflags "-s -w -X main.GIT_COMMIT=${SHORT_SHA} -X main.BUILD_TIME=${BUILD_TIME}" \
+            -o peerapi-agent_${{ matrix.goos }}_${{ matrix.goarch }}
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
@@ -53,6 +58,9 @@ jobs:
     name: Release to GitHub
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -73,10 +81,53 @@ jobs:
             echo "prerelease=false" >> $GITHUB_OUTPUT
           fi
 
-      - name: Prepare release files
+      - name: Prepare release files and manifest
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          FULL_COMMIT: ${{ github.sha }}
         run: |
           mkdir -p release
           find artifacts -type f -exec mv {} release/ \;
+          (cd release && sha256sum peerapi-agent_* > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, re
+
+          with open('src/version.go', 'r', encoding='utf-8') as f:
+              src = f.read()
+          m = re.search(r'SERVER_VERSION\s*=\s*"([^"]+)"', src)
+          version = m.group(1) if m else 'unknown'
+
+          full_commit = os.environ['FULL_COMMIT']
+          short_commit = full_commit[:7]
+
+          assets = {}
+          for name in sorted(os.listdir('release')):
+              if not name.startswith('peerapi-agent_'):
+                  continue
+              path = os.path.join('release', name)
+              h = hashlib.sha256()
+              with open(path, 'rb') as fp:
+                  for chunk in iter(lambda: fp.read(65536), b''):
+                      h.update(chunk)
+              platform_key = name[len('peerapi-agent_'):]
+              assets[platform_key] = {
+                  'name': name,
+                  'sha256': h.hexdigest(),
+                  'size': os.path.getsize(path),
+              }
+
+          manifest = {
+              'tag': os.environ['RELEASE_TAG'],
+              'version': version,
+              'commit': short_commit,
+              'fullCommit': full_commit,
+              'publishedAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'assets': assets,
+          }
+          with open('release/manifest.json', 'w', encoding='utf-8') as f:
+              json.dump(manifest, f, indent=2)
+              f.write('\n')
+          PY
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

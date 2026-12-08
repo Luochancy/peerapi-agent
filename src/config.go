@@ -100,6 +100,22 @@ type directConfig struct {
 	DN42InterfaceSecurityCommunity   int    `toml:"dn42InterfaceSecurityCommunity"`
 }
 
+type ixConfig struct {
+	ID                             string `toml:"id"`
+	Name                           string `toml:"name"`
+	Interface                      string `toml:"interface"`
+	DefaultMTU                     int    `toml:"defaultMTU"`
+	LocalIPv4                      string `toml:"localIPv4"`
+	LocalIPv6                      string `toml:"localIPv6"`
+	LocalIPv6LinkLocal             string `toml:"localIPv6LinkLocal"`
+	Subnet4                        string `toml:"subnet4"`
+	Subnet6                        string `toml:"subnet6"`
+	ManagePeerIP                   bool   `toml:"managePeerIP"`
+	Note                           string `toml:"note"`
+	DN42BandwidthCommunity         int    `toml:"dn42BandwidthCommunity"`
+	DN42InterfaceSecurityCommunity int    `toml:"dn42InterfaceSecurityCommunity"`
+}
+
 type loggerConfig struct {
 	File           string `toml:"file"`
 	MaxSize        int    `toml:"maxSize"`
@@ -153,6 +169,13 @@ type ipConfig struct {
 	IPv6LinkLocal string `toml:"ipv6LinkLocal"`
 }
 
+type updateConfig struct {
+	Enabled      bool     `toml:"enabled"`
+	GitHubRepo   string   `toml:"githubRepo"`
+	AllowedHosts []string `toml:"allowedHosts"`
+	RestartMode  string   `toml:"restartMode"`
+}
+
 type config struct {
 	Server    serverConfig        `toml:"server"`
 	PeerAPI   peerApiCenterConfig `toml:"peerApiCenter"`
@@ -163,8 +186,10 @@ type config struct {
 	WireGuard wireGuardConfig     `toml:"wireguard"`
 	GRE       greConfig           `toml:"gre"`
 	Direct    directConfig        `toml:"direct"`
+	IX        []ixConfig          `toml:"ix"`
 	Logger    loggerConfig        `toml:"logger"`
 	PeerProbe peerProbeConfig     `toml:"peerProbe"`
+	Update    updateConfig        `toml:"update"`
 }
 
 func loadConfig(filename string) (*config, error) {
@@ -188,6 +213,16 @@ func loadConfig(filename string) (*config, error) {
 			IfaceIP6AutoConfig: false,
 			IfaceRPFilter:      0,
 			IfaceAcceptLocal:   true,
+		},
+		Update: updateConfig{
+			Enabled:    true,
+			GitHubRepo: "Luochancy/peerapi-agent",
+			AllowedHosts: []string{
+				"github.com",
+				"objects.githubusercontent.com",
+				"release-assets.githubusercontent.com",
+			},
+			RestartMode: "exec",
 		},
 	}
 
@@ -237,6 +272,10 @@ func loadConfig(filename string) (*config, error) {
 			return cfg, err
 		}
 		cfg.Bird.BGPPeerConfTemplate = tmpl
+	}
+
+	if err := normalizeAndValidateIXConfigs(cfg); err != nil {
+		return cfg, err
 	}
 
 	return cfg, nil
@@ -394,6 +433,23 @@ localIPv6LinkLocal = ""
 dn42BandwidthCommunity = 24
 dn42InterfaceSecurityCommunity = 34
 
+# Optional: configure one or more pre-existing IX interfaces for direct BGP peering.
+# Enable "ix:<id>" in the node's linkTypes on the admin panel to allow peers to use it.
+# [[ix]]
+# id = "dn42ix-hk"
+# name = "DN42 IX HK"
+# interface = "ix-dn42hk"
+# defaultMTU = 1500
+# localIPv4 = "172.23.x.x"
+# localIPv6 = "fd42::x"
+# localIPv6LinkLocal = ""
+# subnet4 = "172.23.x.0/24"
+# subnet6 = "fd42::/64"
+# managePeerIP = false
+# note = "Optional peering note"
+# dn42BandwidthCommunity = 24
+# dn42InterfaceSecurityCommunity = 34
+
 [peerProbe]
 enabled = true
 intervalSeconds = 300
@@ -427,6 +483,12 @@ sessionWorkerCount = 64
 maxRTTMetricsHistroy = 288
 geoCheckInterval = 900
 filterParamsUpdateInterval = 3600
+
+[update]
+enabled = true
+githubRepo = "Luochancy/peerapi-agent"
+allowedHosts = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"]
+restartMode = "exec"
 `
 
 	return os.WriteFile(path, []byte(defaultConfig), 0644)

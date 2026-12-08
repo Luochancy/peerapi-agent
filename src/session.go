@@ -49,7 +49,7 @@ func shortSessionID(uuid string) string {
 
 func birdSessionName(session *BgpSession) string {
 	sanitized := sanitizeBirdSymbol(session.Interface)
-	if session.Type == "direct" && session.UUID != "" {
+	if isSharedPhysicalType(session.Type) && session.UUID != "" {
 		return fmt.Sprintf("DN42_%d_%s_%s", session.ASN, sanitized, shortSessionID(session.UUID))
 	}
 	return fmt.Sprintf("DN42_%d_%s", session.ASN, sanitized)
@@ -57,27 +57,44 @@ func birdSessionName(session *BgpSession) string {
 
 func birdPeerConfPath(session *BgpSession) string {
 	sanitized := sanitizeBirdSymbol(session.Interface)
-	if session.Type == "direct" && session.UUID != "" {
+	if isSharedPhysicalType(session.Type) && session.UUID != "" {
 		return path.Join(cfg.Bird.BGPPeerConfDir, fmt.Sprintf("%s_%d_%s.conf", sanitized, session.ASN, shortSessionID(session.UUID)))
 	}
 	return path.Join(cfg.Bird.BGPPeerConfDir, sanitized+".conf")
 }
 
 func getSessionLocalIPs(session *BgpSession) (string, string, string) {
-	if session != nil && session.Type == "direct" {
-		v4 := cfg.Direct.LocalIPv4
-		if v4 == "" {
-			v4 = cfg.IP.IPv4
+	if session != nil {
+		if ixCfg, ok := findIXConfig(session.Type); ok {
+			v4, v6, v6ll := ixCfg.LocalIPv4, ixCfg.LocalIPv6, ixCfg.LocalIPv6LinkLocal
+			if ixCfg.ManagePeerIP {
+				if v4 == "" {
+					v4 = cfg.IP.IPv4
+				}
+				if v6 == "" {
+					v6 = cfg.IP.IPv6
+				}
+				if v6ll == "" {
+					v6ll = cfg.IP.IPv6LinkLocal
+				}
+			}
+			return v4, v6, v6ll
 		}
-		v6 := cfg.Direct.LocalIPv6
-		if v6 == "" {
-			v6 = cfg.IP.IPv6
+		if session.Type == "direct" {
+			v4 := cfg.Direct.LocalIPv4
+			if v4 == "" {
+				v4 = cfg.IP.IPv4
+			}
+			v6 := cfg.Direct.LocalIPv6
+			if v6 == "" {
+				v6 = cfg.IP.IPv6
+			}
+			v6ll := cfg.Direct.LocalIPv6LinkLocal
+			if v6ll == "" {
+				v6ll = cfg.IP.IPv6LinkLocal
+			}
+			return v4, v6, v6ll
 		}
-		v6ll := cfg.Direct.LocalIPv6LinkLocal
-		if v6ll == "" {
-			v6ll = cfg.IP.IPv6LinkLocal
-		}
-		return v4, v6, v6ll
 	}
 	return cfg.IP.IPv4, cfg.IP.IPv6, cfg.IP.IPv6LinkLocal
 }
@@ -137,6 +154,10 @@ func configureSession(session *BgpSession) error {
 			if cleanupErr := cleanupDirectInterface(session); cleanupErr != nil {
 				log.Printf("Warning: rollback cleanupDirectInterface failed for %s: %v", session.Interface, cleanupErr)
 			}
+		} else if isIXType(session.Type) {
+			if cleanupErr := cleanupIXInterface(session); cleanupErr != nil {
+				log.Printf("Warning: rollback cleanupIXInterface failed for %s: %v", session.Interface, cleanupErr)
+			}
 		} else {
 			if cleanupErr := deleteInterface(session.Interface); cleanupErr != nil {
 				log.Printf("Warning: rollback deleteInterface failed for %s: %v", session.Interface, cleanupErr)
@@ -159,6 +180,12 @@ func deleteSession(session *BgpSession) error {
 		// Direct Ethernet: clean up IP addresses but keep the physical interface intact
 		if err := cleanupDirectInterface(session); err != nil {
 			log.Printf("Warning: Failed to cleanup direct interface %s: %v", session.Interface, err)
+			interfaceErr = err
+		}
+	} else if isIXType(session.Type) {
+		// IX interface: never delete the shared IX interface; only clean peer IPs if managePeerIP is enabled
+		if err := cleanupIXInterface(session); err != nil {
+			log.Printf("Warning: Failed to cleanup IX interface %s: %v", session.Interface, err)
 			interfaceErr = err
 		}
 	} else {
@@ -196,6 +223,9 @@ func configureInterface(session *BgpSession) error {
 	case "direct":
 		return configureDirectInterface(ctx, session)
 	default:
+		if isIXType(session.Type) {
+			return configureIXInterface(ctx, session)
+		}
 		return fmt.Errorf("unsupported session type: %s", session.Type)
 	}
 }
@@ -348,6 +378,68 @@ func configureDirectInterface(ctx context.Context, session *BgpSession) error {
 
 	log.Printf("Successfully configured direct interface %s for session %s",
 		session.Interface, session.UUID)
+	return nil
+}
+
+// configureIXInterface verifies a pre-configured IX interface for BGP peering.
+// By default (managePeerIP=false), it does NOT mutate interface IP addresses or routes
+// because the IX interface already holds its peering LAN subnet.
+func configureIXInterface(ctx context.Context, session *BgpSession) error {
+	ixCfg, ok := findIXConfig(session.Type)
+	if !ok {
+		return fmt.Errorf("IX %s is not configured on this agent", session.Type)
+	}
+
+	// Defense in depth: only allow sessions on the authoritative configured interface for this IX
+	if session.Interface != ixCfg.Interface {
+		return fmt.Errorf("interface %s is not permitted for IX %s (expected %s)", session.Interface, ixCfg.ID, ixCfg.Interface)
+	}
+
+	exists, err := interfaceExists(session.Interface)
+	if err != nil {
+		return fmt.Errorf("failed to check IX interface %s: %v", session.Interface, err)
+	}
+	if !exists {
+		return fmt.Errorf("IX interface %s does not exist — the IX interface must be pre-configured", session.Interface)
+	}
+
+	// Validate peer IPs against IX peering LAN subnets (or standard IP rules)
+	if err := validateIXPeerIP(session.IPv4, ixCfg.LocalIPv4, ixCfg.Subnet4, "IPv4"); err != nil {
+		return err
+	}
+	if err := validateIXPeerIP(session.IPv6, ixCfg.LocalIPv6, ixCfg.Subnet6, "IPv6"); err != nil {
+		return err
+	}
+	if err := validateIXPeerIP(session.IPv6LinkLocal, ixCfg.LocalIPv6LinkLocal, "", "IPv6 Link Local"); err != nil {
+		return err
+	}
+
+	if ixCfg.ManagePeerIP {
+		if err := configureDirectIPAddresses(ctx, session); err != nil {
+			return err
+		}
+		if err := bringUpInterface(ctx, session); err != nil {
+			return fmt.Errorf("failed to bring up IX interface: %v", err)
+		}
+	} else {
+		// Ensure interface is admin-up without mutating its existing peering LAN subnet or routes
+		if output, err := runIPWithCtx(ctx, "link", "set", "up", "dev", session.Interface); err != nil {
+			return fmt.Errorf("failed to bring up IX interface %s: %v (output: \"%s\")", session.Interface, err, output)
+		}
+	}
+
+	log.Printf("Successfully prepared IX interface %s (%s) for session %s (managePeerIP=%v)",
+		session.Interface, ixCfg.Name, session.UUID, ixCfg.ManagePeerIP)
+	return nil
+}
+
+// cleanupIXInterface preserves the shared IX interface and only removes peer-scoped IPs when managePeerIP=true.
+func cleanupIXInterface(session *BgpSession) error {
+	ixCfg, ok := findIXConfig(session.Type)
+	if ok && ixCfg.ManagePeerIP {
+		return cleanupDirectInterface(session)
+	}
+	log.Printf("Preserving shared IX interface %s for session %s (managePeerIP=false)", session.Interface, session.UUID)
 	return nil
 }
 
@@ -664,6 +756,11 @@ func getCommunityValues(sessionType string) (int, int) {
 	case "direct":
 		ifBwCommunity = cfg.Direct.DN42BandwidthCommunity
 		ifSecCommunity = cfg.Direct.DN42InterfaceSecurityCommunity
+	default:
+		if ixCfg, ok := findIXConfig(sessionType); ok {
+			ifBwCommunity = ixCfg.DN42BandwidthCommunity
+			ifSecCommunity = ixCfg.DN42InterfaceSecurityCommunity
+		}
 	}
 
 	return ifBwCommunity, ifSecCommunity

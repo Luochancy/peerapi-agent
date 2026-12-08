@@ -50,10 +50,19 @@ var trafficMutex sync.RWMutex // Protects localTrafficRate
 var rttTrackers = make(map[string]*RTTTracker) // Key is session.UUID
 var rttMutex sync.RWMutex                      // Dedicated mutex for RTT-related operations
 
+// restartChan triggers a graceful shutdown followed by execve restart into the updated binary path.
+var restartChan = make(chan string, 1)
+
 func main() {
 	configFile := flag.String("c", "config/config.toml", "Path to the TOML configuration file")
 	help := flag.Bool("h", false, "Print this message")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(SERVER_SIGNATURE)
+		return
+	}
 
 	if *help {
 		fmt.Fprintln(os.Stderr, "Usage:", os.Args[0], "[-c config_file]")
@@ -183,12 +192,16 @@ func main() {
 		}
 	}()
 
-	// Wait for shutdown signal or server error
+	// Wait for shutdown signal, server error, or remote update restart trigger
+	var restartExePath string
 	select {
 	case sig := <-shutdownChan:
 		log.Printf("Shutdown signal received: %v", sig)
 	case err := <-serverShutdown:
 		log.Printf("HTTP server error: %v", err)
+	case exePath := <-restartChan:
+		log.Printf("Remote update ready, initiating graceful restart into %s", exePath)
+		restartExePath = exePath
 	}
 
 	// Initiate graceful shutdown
@@ -234,6 +247,16 @@ func main() {
 
 	// Perform final resource cleanup
 	cleanupResources()
+
+	if restartExePath != "" {
+		log.Printf("Executing updated binary %s...", restartExePath)
+		if logger != nil {
+			logger.Close()
+			logger = nil
+		}
+		reExecAfterUpdate(restartExePath)
+		return
+	}
 
 	log.Println("Server gracefully stopped")
 }

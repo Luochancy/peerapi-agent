@@ -23,6 +23,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -239,16 +240,22 @@ func sendHeartbeat(httpClient *http.Client, uname string) {
 
 	// Prepare request body
 	requestBody := map[string]any{
-		"version":   SERVER_SIGNATURE,
-		"kernel":    uname,
-		"loadAvg":   getLoadAverageStr(),
-		"uptime":    getUptimeSeconds(),
-		"rs":        routerSoftware,
-		"tx":        tx,
-		"rx":        rx,
-		"tcp":       getTcpConnections(),
-		"udp":       getUdpConnections(),
-		"timestamp": time.Now().UnixMilli(),
+		"version":             SERVER_SIGNATURE,
+		"agentVersion":        SERVER_VERSION,
+		"agentCommit":         GIT_COMMIT,
+		"agentOs":             runtime.GOOS,
+		"agentArch":           runtime.GOARCH,
+		"remoteUpdateEnabled": cfg.Update.Enabled,
+		"ixInterfaces":        getIXSummaryList(),
+		"kernel":              uname,
+		"loadAvg":             getLoadAverageStr(),
+		"uptime":              getUptimeSeconds(),
+		"rs":                  routerSoftware,
+		"tx":                  tx,
+		"rx":                  rx,
+		"tcp":                 getTcpConnections(),
+		"udp":                 getUdpConnections(),
+		"timestamp":           time.Now().UnixMilli(),
 	}
 
 	jsonBody, err := json.Marshal(requestBody)

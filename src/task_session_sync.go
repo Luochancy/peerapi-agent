@@ -297,10 +297,10 @@ func processChangedSession(newSession *BgpSession, oldSession *BgpSession, nextL
 		checkAndValidateSession(newSession)
 	}
 
-	// Clean up old resources first if interface or link type changed (or direct peer IPs changed) before reconfiguring
+	// Clean up old resources first if interface or link type changed (or direct/IX peer IPs changed) before reconfiguring
 	needsPreCleanup := oldSession.Interface != newSession.Interface ||
 		oldSession.Type != newSession.Type ||
-		(oldSession.Type == "direct" && (oldSession.IPv4 != newSession.IPv4 || oldSession.IPv6 != newSession.IPv6 || oldSession.IPv6LinkLocal != newSession.IPv6LinkLocal))
+		(isSharedPhysicalType(oldSession.Type) && (oldSession.IPv4 != newSession.IPv4 || oldSession.IPv6 != newSession.IPv6 || oldSession.IPv6LinkLocal != newSession.IPv6LinkLocal))
 
 	// Handle session based on its new status
 	var lastError string
@@ -542,13 +542,19 @@ func validateWireGuardPublicKey(key string) error {
 // validateEndpoint validates endpoint addresses (IP:port or hostname:port)
 func validateEndpoint(endpoint, sessionType string) error {
 	if endpoint == "" {
-		if sessionType == "wireguard" || sessionType == "direct" {
-			return nil // WireGuard can work without endpoint for incoming connections; direct Ethernet uses pre-configured physical interfaces
+		if sessionType == "wireguard" || isSharedPhysicalType(sessionType) {
+			return nil // WireGuard can work without endpoint for incoming connections; direct Ethernet and IX use pre-configured interfaces
 		}
 		return fmt.Errorf("endpoint is required for this session type")
 	}
 
-	// GRE / IP6GRE / direct endpoints are bare IPs (no port)
+	// GRE / IP6GRE / direct / IX endpoints are bare IPs (no port)
+	if isSharedPhysicalType(sessionType) {
+		if net.ParseIP(endpoint) == nil {
+			return fmt.Errorf("invalid direct/IX endpoint (expected valid IP address)")
+		}
+		return nil
+	}
 	switch sessionType {
 	case "gre":
 		ip := net.ParseIP(endpoint)
@@ -560,11 +566,6 @@ func validateEndpoint(endpoint, sessionType string) error {
 		ip := net.ParseIP(endpoint)
 		if ip == nil || ip.To4() != nil {
 			return fmt.Errorf("invalid IP6GRE endpoint (expected valid IPv6 address)")
-		}
-		return nil
-	case "direct":
-		if net.ParseIP(endpoint) == nil {
-			return fmt.Errorf("invalid direct endpoint (expected valid IP address)")
 		}
 		return nil
 	}
@@ -653,7 +654,13 @@ func validateSessionInputs(session *BgpSession) error {
 	case "gre", "ip6gre", "direct":
 		// GRE/IP6GRE/direct sessions do not require credentials, so we skip validation
 	default:
-		return fmt.Errorf("unsupported session type")
+		if isIXType(session.Type) {
+			if _, ok := findIXConfig(session.Type); !ok {
+				return fmt.Errorf("IX %q is not configured on this agent", session.Type)
+			}
+		} else {
+			return fmt.Errorf("unsupported session type")
+		}
 	}
 
 	// Validate MTU
