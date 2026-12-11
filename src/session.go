@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"log"
@@ -27,7 +28,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -87,14 +87,92 @@ func getSessionLocalIPs(session *BgpSession) (string, string, string) {
 	return cfg.IP.IPv4, cfg.IP.IPv6, cfg.IP.IPv6LinkLocal
 }
 
-func writeBirdConfAtomically(confPath string, content []byte) error {
+func writeBirdConfAtomically(confPath string, content []byte, mode os.FileMode) error {
 	tmpPath := confPath + ".tmp"
-	if err := os.WriteFile(tmpPath, content, 0644); err != nil {
+	if err := os.WriteFile(tmpPath, content, mode); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("failed to write temporary BIRD config %s: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, confPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("failed to atomically replace BIRD config %s: %w", confPath, err)
+	}
+	return nil
+}
+
+type birdConfigChange struct {
+	path    string
+	content []byte
+	mode    os.FileMode
+	remove  bool
+}
+
+func (change birdConfigChange) write() error {
+	if !change.remove {
+		return writeBirdConfAtomically(change.path, change.content, change.mode)
+	}
+	if err := os.Remove(change.path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// applyBirdConfig runs under sessionReconcileMutex so another task cannot load a partial change.
+func applyBirdConfig(changes []birdConfigChange, reload func() error) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	var backups []birdConfigChange
+	restore := func() error {
+		var restoreErr error
+		for i := len(backups) - 1; i >= 0; i-- {
+			if err := backups[i].write(); err != nil {
+				restoreErr = errors.Join(restoreErr, fmt.Errorf("restore %s: %w", backups[i].path, err))
+			}
+		}
+		return restoreErr
+	}
+	for _, change := range changes {
+		backup := birdConfigChange{path: change.path}
+		info, err := os.Stat(change.path)
+		switch {
+		case err == nil:
+			backup.mode = info.Mode().Perm()
+			backup.content, err = os.ReadFile(change.path)
+			if err != nil {
+				return errors.Join(err, restore())
+			}
+			change.mode = backup.mode
+		case os.IsNotExist(err):
+			backup.remove = true
+		default:
+			return errors.Join(err, restore())
+		}
+		if err := change.write(); err != nil {
+			return errors.Join(fmt.Errorf("update %s: %w", change.path, err), restore())
+		}
+		backups = append(backups, backup)
+	}
+	if err := reload(); err != nil {
+		if restoreErr := restore(); restoreErr != nil {
+			return errors.Join(err, restoreErr)
+		}
+		// Reapply the restored files even after an ambiguous socket error.
+		if restoreErr := reload(); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("reload restored BIRD configuration: %w", restoreErr))
+		}
+		return err
+	}
+	return nil
+}
+
+func reloadBirdConfig() error {
+	ok, err := birdPool.Configure()
+	if err != nil {
+		return fmt.Errorf("reload BIRD: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("BIRD configuration reload failed")
 	}
 	return nil
 }
@@ -120,8 +198,6 @@ type BirdTemplateData struct {
 	FilterParamsIPv4  string
 	FilterParamsIPv6  string
 }
-
-var birdConfMutex sync.Mutex
 
 // configureSession sets up both the network interface and BIRD configuration for a BGP session.
 func configureSession(session *BgpSession) error {
@@ -159,40 +235,21 @@ func configureSession(session *BgpSession) error {
 
 // deleteSession tears down a BGP session by removing both the interface and BIRD configuration.
 func deleteSession(session *BgpSession) error {
-	if err := removePeerProbeIPv6Route(session); err != nil {
-		log.Printf("Warning: failed to remove peer probe route for session %s: %v", session.UUID, err)
+	if err := validateInterfaceName(session.Interface); err != nil {
+		return err
 	}
-
-	var interfaceErr error
-	if session.Type == "direct" {
-		// Direct Ethernet: clean up IP addresses but keep the physical interface intact
-		if err := cleanupDirectInterface(session); err != nil {
-			log.Printf("Warning: Failed to cleanup direct interface %s: %v", session.Interface, err)
-			interfaceErr = err
-		}
-	} else if isIXType(session.Type) {
-		// IX interface: never delete the shared IX interface; only clean peer IPs if managePeerIP is enabled
-		if err := cleanupIXInterface(session); err != nil {
-			log.Printf("Warning: Failed to cleanup IX interface %s: %v", session.Interface, err)
-			interfaceErr = err
-		}
-	} else {
-		if err := deleteInterface(session.Interface); err != nil {
-			log.Printf("Warning: Failed to delete interface %s: %v", session.Interface, err)
-			interfaceErr = err
-		}
+	if err := deleteBird(session); err != nil {
+		return err
 	}
-
-	birdErr := deleteBird(session)
-
-	if interfaceErr != nil {
-		return interfaceErr
+	routeErr := removePeerProbeIPv6Route(session)
+	switch {
+	case session.Type == "direct":
+		return errors.Join(routeErr, cleanupDirectInterface(session))
+	case isIXType(session.Type):
+		return errors.Join(routeErr, cleanupIXInterface(session))
+	default:
+		return errors.Join(routeErr, deleteInterface(session.Interface))
 	}
-	if birdErr != nil {
-		return birdErr
-	}
-
-	return nil
 }
 
 // configureInterface sets up network interfaces based on the BGP session parameters.
@@ -657,6 +714,7 @@ func cleanupDirectInterface(session *BgpSession) error {
 		{localIPv6, session.IPv6, 128, "IPv6"},
 	}
 
+	var cleanupErrors []error
 	for _, addr := range addresses {
 		// Never delete bare local IPs without a peer scope — doing so removes the router's shared IP!
 		if addr.local == "" || addr.peer == "" {
@@ -665,8 +723,8 @@ func cleanupDirectInterface(session *BgpSession) error {
 		args := []string{"addr", "del", "dev", session.Interface, ensureCIDR(addr.local, addr.prefixLen), "peer", ensureCIDR(addr.peer, addr.prefixLen)}
 		if output, err := runIPWithCtx(ctx, args...); err != nil {
 			if !isIgnorableRouteError(output) && !strings.Contains(output, "Cannot assign requested address") {
-				log.Printf("Warning: failed to remove %s address from interface %s: %v (output: \"%s\")",
-					addr.label, session.Interface, err, output)
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("remove %s address from %s: %w (%s)",
+					addr.label, session.Interface, err, output))
 			}
 		}
 	}
@@ -677,26 +735,27 @@ func cleanupDirectInterface(session *BgpSession) error {
 		if dest != "" {
 			if output, err := runIPWithCtx(ctx, "-6", "route", "del", dest, "dev", session.Interface); err != nil {
 				if !isIgnorableRouteError(output) {
-					log.Printf("Warning: failed to remove IPv6 route %s from interface %s: %v (output: \"%s\")",
-						dest, session.Interface, err, output)
+					cleanupErrors = append(cleanupErrors, fmt.Errorf("remove IPv6 route %s from %s: %w (%s)",
+						dest, session.Interface, err, output))
 				}
 			}
 		}
 	}
 
-	log.Printf("Successfully cleaned up direct interface %s for session %s", session.Interface, session.UUID)
-	return nil
+	return errors.Join(cleanupErrors...)
 }
 
 func configureBird(session *BgpSession) error {
-	confPath := birdPeerConfPath(session)
-	log.Printf("Configuring BIRD for session %s (interface: %s)", session.UUID, session.Interface)
+	content, err := renderBirdConfig(session, 0)
+	if err != nil {
+		return err
+	}
+	return applyBirdConfig([]birdConfigChange{{path: birdPeerConfPath(session), content: content, mode: 0644}}, reloadBirdConfig)
+}
 
-	birdConfMutex.Lock()
-	defer birdConfMutex.Unlock()
-
+func renderBirdConfig(session *BgpSession, latency int) ([]byte, error) {
 	if cfg.Bird.BGPPeerConfTemplate == nil {
-		return fmt.Errorf("BIRD peer configuration template is not initialized")
+		return nil, fmt.Errorf("BIRD peer configuration template is not initialized")
 	}
 
 	ifBwCommunity, ifSecCommunity := getCommunityValues(session.Type)
@@ -706,28 +765,13 @@ func configureBird(session *BgpSession) error {
 	sessionName := birdSessionName(session)
 
 	var rendered bytes.Buffer
+	var err error
 	if mpBGP {
-		if err := generateMPBGPConfig(&rendered, session, sessionName, extendedNexthop, ifBwCommunity, ifSecCommunity); err != nil {
-			return err
-		}
+		err = generateMPBGPConfig(&rendered, session, sessionName, extendedNexthop, latency, ifBwCommunity, ifSecCommunity)
 	} else {
-		if err := generateTraditionalBGPConfig(&rendered, session, sessionName, extendedNexthop, ifBwCommunity, ifSecCommunity); err != nil {
-			return err
-		}
+		err = generateTraditionalBGPConfig(&rendered, session, sessionName, extendedNexthop, latency, ifBwCommunity, ifSecCommunity)
 	}
-
-	if err := writeBirdConfAtomically(confPath, rendered.Bytes()); err != nil {
-		return err
-	}
-
-	if ok, err := birdPool.Configure(); err != nil {
-		return fmt.Errorf("failed to reload BIRD: %w", err)
-	} else if !ok {
-		return fmt.Errorf("BIRD configuration reload failed")
-	}
-
-	log.Printf("Configured BIRD for session %s", session.UUID)
-	return nil
+	return rendered.Bytes(), err
 }
 
 func getCommunityValues(sessionType string) (int, int) {
@@ -754,15 +798,15 @@ func getCommunityValues(sessionType string) (int, int) {
 	return ifBwCommunity, ifSecCommunity
 }
 
-func generateMPBGPConfig(out *bytes.Buffer, session *BgpSession, sessionName string, extendedNexthop bool, ifBwCommunity, ifSecCommunity int) error {
+func generateMPBGPConfig(out *bytes.Buffer, session *BgpSession, sessionName string, extendedNexthop bool, latency, ifBwCommunity, ifSecCommunity int) error {
 	interfaceAddr, neighborFamily, err := getNeighborAddressAndFamily(session)
 	if err != nil {
 		return err
 	}
 	sourceAddr := getBirdSourceAddress(session, neighborFamily)
 
-	filterParamsIPv4 := fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
-	filterParamsIPv6 := fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
+	filterParamsIPv4 := composeFilterParams(latency, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
+	filterParamsIPv6 := composeFilterParams(latency, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
 
 	templateData := BirdTemplateData{
 		SessionName:       sessionName,
@@ -786,7 +830,7 @@ func generateMPBGPConfig(out *bytes.Buffer, session *BgpSession, sessionName str
 	return nil
 }
 
-func generateTraditionalBGPConfig(out *bytes.Buffer, session *BgpSession, sessionName string, extendedNexthop bool, ifBwCommunity, ifSecCommunity int) error {
+func generateTraditionalBGPConfig(out *bytes.Buffer, session *BgpSession, sessionName string, extendedNexthop bool, latency, ifBwCommunity, ifSecCommunity int) error {
 	if session.IPv6LinkLocal != "" || session.IPv6 != "" {
 		var interfaceAddr string
 		var neighborFamily string
@@ -810,8 +854,8 @@ func generateTraditionalBGPConfig(out *bytes.Buffer, session *BgpSession, sessio
 			IPv6ShouldImport:  true,
 			IPv6ShouldExport:  true,
 			ExtendedNextHopOn: extendedNexthop,
-			FilterParamsIPv4:  fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4)),
-			FilterParamsIPv6:  fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6)),
+			FilterParamsIPv4:  composeFilterParams(latency, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4)),
+			FilterParamsIPv6:  composeFilterParams(latency, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6)),
 		}
 
 		if err := cfg.Bird.BGPPeerConfTemplate.Execute(out, templateData); err != nil {
@@ -832,8 +876,8 @@ func generateTraditionalBGPConfig(out *bytes.Buffer, session *BgpSession, sessio
 			IPv6ShouldImport:  false,
 			IPv6ShouldExport:  false,
 			ExtendedNextHopOn: extendedNexthop,
-			FilterParamsIPv4:  fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4)),
-			FilterParamsIPv6:  fmt.Sprintf("%d,%d,%d,%d,%d", 0, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6)),
+			FilterParamsIPv4:  composeFilterParams(latency, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4)),
+			FilterParamsIPv6:  composeFilterParams(latency, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6)),
 		}
 
 		if err := cfg.Bird.BGPPeerConfTemplate.Execute(out, templateData); err != nil {
@@ -873,26 +917,8 @@ func getBirdSourceAddress(session *BgpSession, neighborFamily string) string {
 }
 
 func deleteBird(session *BgpSession) error {
-	confPath := birdPeerConfPath(session)
-
-	birdConfMutex.Lock()
-	defer birdConfMutex.Unlock()
-
-	if err := os.Remove(confPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to remove BIRD configuration file %s: %v", confPath, err)
-	}
-
-	if ok, err := birdPool.Configure(); err != nil {
-		return fmt.Errorf("failed to reload BIRD after deleting %s: %w", confPath, err)
-	} else if !ok {
-		return fmt.Errorf("BIRD configuration reload failed after deleting %s", confPath)
-	}
-
-	log.Printf("Successfully removed BIRD configuration for session %s", session.UUID)
-	return nil
+	// Reload even if the file is absent. BIRD may still be running an older configuration.
+	return applyBirdConfig([]birdConfigChange{{path: birdPeerConfPath(session), remove: true}}, reloadBirdConfig)
 }
 
 func ensurePeerProbeIPv6Route(session *BgpSession) error {

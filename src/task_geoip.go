@@ -267,8 +267,13 @@ func teardownViolatingSession(session *BgpSession, reason string) {
 	log.Printf("[GeoCheck] <%s> Session violates geo rules, tearing down", session.UUID)
 
 	// Report teardown status to PeerAPI
-	err := reportNewStatusToCenter(session.UUID, PEERING_STATUS_TEARDOWN, reason)
+	err := reportNewStatusToCenter(&SessionModifyRequest{
+		Session: session.UUID, Revision: session.Revision, ExpectedStatus: session.Status,
+		Status: PEERING_STATUS_TEARDOWN, LastError: reason,
+	})
 	if err != nil {
 		log.Printf("<%s> Failed to report teardown status: %v", session.UUID, err)
+		return
 	}
+	syncSessions()
 }

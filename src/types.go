@@ -42,6 +42,8 @@ type NodePassthroughRequest struct {
 // Agent API Session types
 type BgpSession struct {
 	UUID          string          `json:"uuid"`
+	Router        string          `json:"router"`
+	Revision      string          `json:"revision"`
 	ASN           uint            `json:"asn"`
 	Status        int             `json:"status"`
 	IPv4          string          `json:"ipv4"`
@@ -63,8 +65,11 @@ type BgpSessionsResponse struct {
 
 // Session Modify request type
 type SessionModifyRequest struct {
-	Status  int    `json:"status"`
-	Session string `json:"session"`
+	Session        string `json:"session"`
+	Revision       string `json:"revision"`
+	ExpectedStatus int    `json:"expectedStatus"`
+	Status         int    `json:"status"`
+	LastError      string `json:"lastError"`
 }
 
 type SessionReportRequest struct {

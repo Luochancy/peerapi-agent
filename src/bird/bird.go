@@ -577,27 +577,49 @@ func (bp *BirdPool) ShowRouteForPrefix(prefix string) (string, error) {
 // This does not affect by pool size, always use a new conn
 func (bp *BirdPool) Configure() (bool, error) {
 	bp.waitForDialWindow()
+	status, reply, err := bp.configCommand("configure")
+	if err != nil {
+		return false, err
+	}
+	switch status {
+	case 3:
+		return true, nil
+	case 4, 5:
+		// BIRD can acknowledge a reconfiguration before retiring the old protocols.
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			time.Sleep(200 * time.Millisecond)
+			status, reply, err = bp.configCommand("configure status")
+			if err != nil {
+				return false, err
+			}
+			if status != 0 {
+				break
+			}
+			if strings.Contains(reply, "Daemon is up and running") {
+				return true, nil
+			}
+		}
+	}
+	return false, fmt.Errorf("BIRD reconfiguration did not complete (code %d): %s", status, reply)
+}
+
+func (bp *BirdPool) configCommand(command string) (int, string, error) {
 	bc, err := NewBirdConnection(bp.socketPath)
 	if err != nil {
 		bp.recordDialFailure()
-		return false, err
+		return 0, "", err
 	}
 	bp.resetDialBackoff()
 	defer bc.Close()
 
-	if err := bc.Write("configure"); err != nil {
-		return false, err
+	if err := bc.Write(command); err != nil {
+		return 0, "", err
 	}
 
 	var reply bytes.Buffer
 	statusCode, err := bc.ReadWithStatus(&reply)
-	if err != nil {
-		return false, err
-	}
-	if statusCode >= 8000 {
-		return false, fmt.Errorf("BIRD configure failed (code %d): %s", statusCode, strings.TrimSpace(reply.String()))
-	}
-	return true, nil
+	return statusCode, strings.TrimSpace(reply.String()), err
 }
 
 // GetProtocolStatus executes "show protocols all <sessionName>" and extracts route statistics

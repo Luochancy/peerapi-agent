@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"slices"
+	"os"
 	"sync"
 	"time"
 )
@@ -121,216 +121,53 @@ func composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, policy
 
 // updateFilterParams updates the filter parameters for all active BGP sessions
 func updateFilterParams() {
-	log.Println("[FilterParamsUpdater] Updating filter parameters...")
+	sessionReconcileMutex.Lock()
+	defer sessionReconcileMutex.Unlock()
 
-	// Get all active sessions
 	sessionMutex.RLock()
 	sessions := make([]BgpSession, 0, len(localSessions))
 	for _, session := range localSessions {
-		if session.Status == PEERING_STATUS_ENABLED || session.Status == PEERING_STATUS_PROBLEM {
+		if session.Status == PEERING_STATUS_ENABLED {
 			sessions = append(sessions, session)
 		}
 	}
 	sessionMutex.RUnlock()
 
-	if len(sessions) == 0 {
-		log.Println("[FilterParamsUpdater] No active sessions to update")
-		return
-	}
-
-	// Calculate effective RTT values for all sessions using RTTTracker.Metric array
 	rttMutex.RLock()
-	effectiveRTTValues := make(map[string]int)
+	effectiveRTTValues := make(map[string]int, len(rttTrackers))
 	for uuid, tracker := range rttTrackers {
 		effectiveRTTValues[uuid] = calculateEffectiveRTT(tracker)
 	}
 	rttMutex.RUnlock()
 
-	// Update each session's BIRD configuration
-	updatedCount := 0
-	failedCount := 0
-
+	var changes []birdConfigChange
 	for _, session := range sessions {
-		// Get the effective RTT value for this session from the tracker
 		rtt, exists := effectiveRTTValues[session.UUID]
 		if !exists {
-			// Fallback to current metric if no tracker exists
+			rtt = -1
 			metricMutex.RLock()
-			if metric, metricExists := localMetrics[session.UUID]; metricExists {
+			if metric, ok := localMetrics[session.UUID]; ok {
 				rtt = metric.RTT.Current
-			} else {
-				rtt = -1 // Default to -1 if no RTT data exists
 			}
 			metricMutex.RUnlock()
 		}
-
-		// Calculate the latency community value
-		latencyCommunityValue := getLatencyCommunityValue(rtt)
-
-		// Log effective RTT value, loss rate, and corresponding community for debugging
-		// rttMutex.RLock()
-		// if tracker, trackerExists := rttTrackers[session.UUID]; trackerExists {
-		// 	log.Printf("[FilterParamsUpdater] Session %s: effective RTT %d ms (loss rate: %.2f%%), mapped to community value %d",
-		// 		session.UUID, rtt, tracker.AvgLoss*100, latencyCommunityValue)
-		// } else {
-		// 	log.Printf("[FilterParamsUpdater] Session %s: RTT %d ms (no tracker), mapped to community value %d",
-		// 		session.UUID, rtt, latencyCommunityValue)
-		// }
-		// rttMutex.RUnlock()
-
-		// Get bandwidth and security community values based on session type
-		ifBwCommunity, ifSecCommunity := getCommunityValues(session.Type)
-
-		// Update the BIRD configuration
-		if err := updateBirdConfig(&session, latencyCommunityValue, ifBwCommunity, ifSecCommunity); err != nil {
-			log.Printf("[FilterParamsUpdater] Failed to update BIRD config for session %s: %v", session.UUID, err)
-			failedCount++
-		} else {
-			updatedCount++
-		}
-	}
-
-	log.Printf("[FilterParamsUpdater] Updated %d sessions, %d failed", updatedCount, failedCount)
-
-	// Reload BIRD configuration
-	reloadBirdConfig()
-}
-
-// updateBirdConfig updates the BIRD configuration for a specific session
-// with latency community values
-func updateBirdConfig(session *BgpSession, latencyCommunity, ifBwCommunity, ifSecCommunity int) error {
-	confPath := birdPeerConfPath(session)
-
-	birdConfMutex.Lock()
-	defer birdConfMutex.Unlock()
-
-	// Re-verify under sessionMutex that this session is still active (prevents resurrecting deleted configs)
-	sessionMutex.RLock()
-	current, exists := localSessions[session.UUID]
-	sessionMutex.RUnlock()
-	if !exists || (current.Status != PEERING_STATUS_ENABLED && current.Status != PEERING_STATUS_PROBLEM) {
-		return nil
-	}
-
-	// Ensure the template is loaded
-	if cfg.Bird.BGPPeerConfTemplate == nil {
-		return fmt.Errorf("BIRD peer configuration template is not initialized")
-	}
-
-	sessionName := birdSessionName(session)
-
-	// Check if MP-BGP or extended nexthop is enabled
-	mpBGP := slices.Contains(session.Extensions, "mp-bgp")
-	extendedNexthop := slices.Contains(session.Extensions, "extended-nexthop")
-
-	var rendered bytes.Buffer
-
-	// Generate the configuration based on BGP type
-	if mpBGP {
-		// For MP-BGP, generate a single protocol that handles both IPv4 and IPv6
-		interfaceAddr, neighborFamily, err := getNeighborAddressAndFamily(session)
+		path := birdPeerConfPath(&session)
+		previous, err := os.ReadFile(path)
 		if err != nil {
-			return err
+			log.Printf("[FilterParamsUpdater] Skipped %s: %v", session.UUID, err)
+			continue
 		}
-
-		filterParamsIPv4 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
-		filterParamsIPv6 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
-
-		sourceAddr := getBirdSourceAddress(session, neighborFamily)
-
-		templateData := BirdTemplateData{
-			SessionName:       sessionName,
-			Interface:         session.Interface,
-			InterfaceAddr:     interfaceAddr,
-			SourceAddress:     sourceAddr,
-			ASN:               session.ASN,
-			IPv4ShouldImport:  true,
-			IPv4ShouldExport:  true,
-			IPv6ShouldImport:  true,
-			IPv6ShouldExport:  true,
-			ExtendedNextHopOn: extendedNexthop,
-			FilterParamsIPv4:  filterParamsIPv4,
-			FilterParamsIPv6:  filterParamsIPv6,
+		content, err := renderBirdConfig(&session, getLatencyCommunityValue(rtt))
+		if err != nil {
+			log.Printf("[FilterParamsUpdater] Failed to render %s: %v", session.UUID, err)
+			continue
 		}
-
-		if err := cfg.Bird.BGPPeerConfTemplate.Execute(&rendered, templateData); err != nil {
-			return fmt.Errorf("failed to generate MP-BGP config: %v", err)
-		}
-	} else {
-		// For traditional BGP, generate separate protocols for IPv4 and IPv6
-		if session.IPv6LinkLocal != "" || session.IPv6 != "" {
-			filterParamsIPv4 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
-			filterParamsIPv6 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
-			var interfaceAddr string
-			var neighborFamily string
-			if session.IPv6LinkLocal != "" {
-				interfaceAddr = fmt.Sprintf("%s%%'%s'", session.IPv6LinkLocal, session.Interface)
-				neighborFamily = "ipv6ll"
-			} else if session.IPv6 != "" {
-				interfaceAddr = session.IPv6
-				neighborFamily = "ipv6"
-			}
-
-			sourceAddr := getBirdSourceAddress(session, neighborFamily)
-
-			templateData := BirdTemplateData{
-				SessionName:       sessionName + "_v6",
-				Interface:         session.Interface,
-				InterfaceAddr:     interfaceAddr,
-				SourceAddress:     sourceAddr,
-				ASN:               session.ASN,
-				IPv4ShouldImport:  false,
-				IPv4ShouldExport:  false,
-				IPv6ShouldImport:  true,
-				IPv6ShouldExport:  true,
-				ExtendedNextHopOn: extendedNexthop,
-				FilterParamsIPv4:  filterParamsIPv4,
-				FilterParamsIPv6:  filterParamsIPv6,
-			}
-
-			if err := cfg.Bird.BGPPeerConfTemplate.Execute(&rendered, templateData); err != nil {
-				return fmt.Errorf("failed to generate IPv6 BGP config: %v", err)
-			}
-		}
-
-		// Generate IPv4 config if an IPv4 address is available
-		if session.IPv4 != "" {
-			filterParamsIPv4 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv4))
-			filterParamsIPv6 := composeFilterParams(latencyCommunity, ifBwCommunity, ifSecCommunity, session.Policy, probeStatusFlag(session.UUID, probeFamilyIPv6))
-			sourceAddr := getBirdSourceAddress(session, "ipv4")
-
-			templateData := BirdTemplateData{
-				SessionName:       sessionName + "_v4",
-				Interface:         session.Interface,
-				InterfaceAddr:     session.IPv4,
-				SourceAddress:     sourceAddr,
-				ASN:               session.ASN,
-				IPv4ShouldImport:  true,
-				IPv4ShouldExport:  true,
-				IPv6ShouldImport:  false,
-				IPv6ShouldExport:  false,
-				ExtendedNextHopOn: extendedNexthop,
-				FilterParamsIPv4:  filterParamsIPv4,
-				FilterParamsIPv6:  filterParamsIPv6,
-			}
-
-			if err := cfg.Bird.BGPPeerConfTemplate.Execute(&rendered, templateData); err != nil {
-				return fmt.Errorf("failed to generate IPv4 BGP config: %v", err)
-			}
+		if !bytes.Equal(previous, content) {
+			changes = append(changes, birdConfigChange{path: path, content: content, mode: 0644})
 		}
 	}
-
-	return writeBirdConfAtomically(confPath, rendered.Bytes())
-}
-
-// reloadBirdConfig reloads the BIRD configuration
-func reloadBirdConfig() {
-	if ok, err := birdPool.Configure(); err != nil {
-		log.Printf("[FilterParamsUpdater] Failed to reload BIRD configuration: %v", err)
-	} else if !ok {
-		log.Printf("[FilterParamsUpdater] BIRD configuration reload failed")
-	} else {
-		log.Printf("[FilterParamsUpdater] BIRD configuration reloaded successfully")
+	if err := applyBirdConfig(changes, reloadBirdConfig); err != nil {
+		log.Printf("[FilterParamsUpdater] Failed to apply BIRD filter changes: %v", err)
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,7 +54,10 @@ var (
 	// Hostname: RFC 1123 compliant
 	hostnameRegex = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
-	syncSessionsRunning atomic.Bool
+	syncSessionsRunning   atomic.Bool
+	sessionReconcileMutex sync.Mutex
+	sessionStates         = make(map[string]sessionSyncState) // Only accessed by syncSessions.
+	sessionIDPattern      = regexp.MustCompile("(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
 )
 
 const (
@@ -107,28 +111,49 @@ func getBgpSessions() ([]BgpSession, error) {
 		return nil, fmt.Errorf("[GetBGPSessions] failed to read response body: %v", err)
 	}
 
-	// Parse response
-	var response PeerApiResponse
+	return decodeSessionSnapshot(body, cfg.PeerAPI.RouterUUID)
+}
+
+func decodeSessionSnapshot(body []byte, router string) ([]BgpSession, error) {
+	var response struct {
+		Code *int            `json:"code"`
+		Data json.RawMessage `json:"data"`
+	}
 	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, fmt.Errorf("[GetBGPSessions] failed to parse response: %v", err)
+		return nil, fmt.Errorf("decode session snapshot: %w", err)
 	}
-
-	if response.Code != 0 {
-		return nil, fmt.Errorf("[GetBGPSessions] got an error response from PeerAPI: %s", response.Message)
+	if response.Code == nil || *response.Code != 0 {
+		return nil, fmt.Errorf("invalid session snapshot response code")
 	}
-
-	// Parse BGP sessions data
 	var data BgpSessionsResponse
-	err = json.Unmarshal(response.Data, &data)
-	if err != nil {
-		return nil, fmt.Errorf("[GetBGPSessions] failed to parse BGP sessions data: %v", err)
+	if err := json.Unmarshal(response.Data, &data); err != nil {
+		return nil, fmt.Errorf("decode snapshot data: %w", err)
+	}
+	if data.BgpSessions == nil {
+		return nil, fmt.Errorf("session snapshot must contain a bgpSessions array")
 	}
 
+	seen := make(map[string]struct{}, len(data.BgpSessions))
+	for i := range data.BgpSessions {
+		session := &data.BgpSessions[i]
+		if !sessionIDPattern.MatchString(session.UUID) || !strings.EqualFold(session.Router, router) ||
+			!sessionIDPattern.MatchString(session.Revision) ||
+			session.Status < PEERING_STATUS_DISABLED || session.Status > PEERING_STATUS_TEARDOWN ||
+			session.ASN == 0 || session.ASN > ASN_MAX || session.Type == "" || validateInterfaceName(session.Interface) != nil {
+			return nil, fmt.Errorf("invalid session snapshot entry at index %d", i)
+		}
+		session.UUID = strings.ToLower(session.UUID)
+		if _, exists := seen[session.UUID]; exists {
+			return nil, fmt.Errorf("duplicate session %s in snapshot", session.UUID)
+		}
+		seen[session.UUID] = struct{}{}
+	}
 	return data.BgpSessions, nil
 }
 
 // reportNewStatusToCenter reports a session status change to the PeerAPI server
-func reportNewStatusToCenter(sessionUUID string, status int, lastError string) error {
+func reportNewStatusToCenter(report *SessionModifyRequest) error {
+	sessionUUID := report.Session
 	// Create HTTP client with timeout
 	client := &http.Client{
 		Timeout: time.Duration(cfg.PeerAPI.RequestTimeout) * time.Second,
@@ -143,14 +168,7 @@ func reportNewStatusToCenter(sessionUUID string, status int, lastError string) e
 		return fmt.Errorf("<%s> failed to generate token: %v", sessionUUID, err)
 	}
 
-	// Prepare request body
-	requestBody := map[string]any{
-		"status":    status,
-		"session":   sessionUUID,
-		"lastError": lastError,
-	}
-
-	jsonBody, err := json.Marshal(requestBody)
+	jsonBody, err := json.Marshal(report)
 	if err != nil {
 		return fmt.Errorf("<%s> failed to marshal request body: %v", sessionUUID, err)
 	}
@@ -194,216 +212,76 @@ func reportNewStatusToCenter(sessionUUID string, status int, lastError string) e
 	return nil
 }
 
-// processNewSession handles a newly discovered session
-func processNewSession(session *BgpSession, nextLocal map[string]BgpSession) {
-	// Validate session inputs if not torndown
-	checkAndValidateSession(session)
-
-	var lastError string
-	switch session.Status {
-	case PEERING_STATUS_QUEUED_FOR_SETUP:
-		err := configureSession(session)
-		if err != nil {
-			lastError = err.Error()
-			session.Status = PEERING_STATUS_PROBLEM
-			log.Printf("[processNewSession] Failed to configure session %s: %v", session.UUID, err)
-		} else {
-			session.Status = PEERING_STATUS_ENABLED
-			log.Printf("[processNewSession] Session %s is enabled and has been set up", session.UUID)
-		}
-		err = reportNewStatusToCenter(session.UUID, session.Status, lastError)
-		if err != nil {
-			log.Printf("[processNewSession] Session %s status update failed: %v",
-				session.UUID, err)
-		}
-
-	case PEERING_STATUS_ENABLED:
-		err1 := configureSession(session)
-		if err1 != nil {
-			lastError = err1.Error()
-			session.Status = PEERING_STATUS_PROBLEM
-			err2 := reportNewStatusToCenter(session.UUID, session.Status, lastError)
-			if err2 != nil {
-				log.Printf("[processNewSession] Session %s status update failed: %v",
-					session.UUID, err2)
-			} else {
-				log.Printf("[processNewSession] Failed to configure session %s: %v", session.UUID, err1)
-			}
-		} else {
-			err2 := reportNewStatusToCenter(session.UUID, PEERING_STATUS_ENABLED, "")
-			if err2 != nil {
-				log.Printf("[processNewSession] Session %s status update failed: %v",
-					session.UUID, err2)
-			} else {
-				log.Printf("[processNewSession] Session %s is enabled and has been set up", session.UUID)
-			}
-		}
-
-	case PEERING_STATUS_PROBLEM:
-		err1 := configureSession(session)
-		if err1 != nil {
-			lastError = err1.Error()
-			err2 := reportNewStatusToCenter(session.UUID, PEERING_STATUS_PROBLEM, lastError)
-			if err2 != nil {
-				log.Printf("[processNewSession] Session %s status update failed: %v",
-					session.UUID, err2)
-			} else {
-				log.Printf("[processNewSession] Failed to configure session %s: %v", session.UUID, err1)
-			}
-		} else {
-			session.Status = PEERING_STATUS_ENABLED
-			err2 := reportNewStatusToCenter(session.UUID, session.Status, "")
-			if err2 != nil {
-				log.Printf("[processNewSession] Session %s status update failed: %v",
-					session.UUID, err2)
-			} else {
-				log.Printf("[processNewSession] Session %s changed from PROBLEM to ENABLED and has been set up", session.UUID)
-			}
-		}
-
-	case PEERING_STATUS_QUEUED_FOR_DELETE:
-		// Best-effort cleanup in case this session was already configured before an agent restart
-		if err := deleteSession(session); err != nil {
-			log.Printf("[processNewSession] Warning: failed to clean up queued-for-delete session %s: %v", session.UUID, err)
-		}
-		err := reportNewStatusToCenter(session.UUID, PEERING_STATUS_DELETED, "")
-		if err == nil {
-			session.Status = PEERING_STATUS_DELETED
-			log.Printf("[processNewSession] Session %s queued for deletion has been cleaned up and notified", session.UUID)
-		}
-
-	default:
-		log.Printf("[processNewSession] Skipping and adding session %s with status %d", session.UUID, session.Status)
-	}
-
-	nextLocal[session.UUID] = *session
+type sessionSyncState struct {
+	local          BgpSession
+	cleaned        bool
+	cleanupPending bool
+	report         *SessionModifyRequest
 }
 
-// processChangedSession handles a session that has changed configuration
-func processChangedSession(newSession *BgpSession, oldSession *BgpSession, nextLocal map[string]BgpSession) {
-	if reflect.DeepEqual(*newSession, *oldSession) {
-		// No changes, just copy to the new map
-		nextLocal[newSession.UUID] = *newSession
-		return
+func reconcileSession(desired BgpSession, previous sessionSyncState, configure, cleanup func(*BgpSession) error) sessionSyncState {
+	if previous.report != nil && desired.Revision == previous.report.Revision &&
+		desired.Status == previous.report.ExpectedStatus {
+		return previous
+	}
+	if !previous.cleanupPending && reflect.DeepEqual(desired, previous.local) {
+		previous.report = nil
+		return previous
 	}
 
-	// special case: delete torndown session,
-	// so that already torndown sessions changed to delete status will not be torndown again
-	var isDeletingTorndownSession bool = (oldSession.Status == PEERING_STATUS_TEARDOWN &&
-		(newSession.Status == PEERING_STATUS_QUEUED_FOR_DELETE ||
-			newSession.Status == PEERING_STATUS_DELETED))
-
-	if !isDeletingTorndownSession {
-		checkAndValidateSession(newSession)
+	result := sessionSyncState{local: desired}
+	old := previous.local
+	if desired.Status == PEERING_STATUS_PENDING_APPROVAL && (old.UUID == "" || previous.cleaned) {
+		result.cleaned = true
+		return result
+	}
+	active := desired.Status == PEERING_STATUS_QUEUED_FOR_SETUP ||
+		desired.Status == PEERING_STATUS_ENABLED || desired.Status == PEERING_STATUS_PROBLEM
+	var validationErr error
+	if active {
+		validationErr = validateSessionInputs(&desired)
 	}
 
-	// Clean up old resources first if interface or link type changed (or direct/IX peer IPs changed) before reconfiguring
-	needsPreCleanup := oldSession.Interface != newSession.Interface ||
-		oldSession.Type != newSession.Type ||
-		(isSharedPhysicalType(oldSession.Type) && (oldSession.IPv4 != newSession.IPv4 || oldSession.IPv6 != newSession.IPv6 || oldSession.IPv6LinkLocal != newSession.IPv6LinkLocal))
+	resources := &desired
+	if old.UUID != "" && !previous.cleaned {
+		resources = &old
+	}
+	identityChanged := resources.Interface != desired.Interface || resources.Type != desired.Type ||
+		(isSharedPhysicalType(resources.Type) && (resources.ASN != desired.ASN ||
+			resources.IPv4 != desired.IPv4 || resources.IPv6 != desired.IPv6 || resources.IPv6LinkLocal != desired.IPv6LinkLocal))
 
-	// Handle session based on its new status
+	if previous.cleanupPending || identityChanged || !active || validationErr != nil {
+		if err := cleanup(resources); err != nil {
+			log.Printf("[SyncSessions] Cleanup failed for %s (will retry): %v", desired.UUID, err)
+			return sessionSyncState{local: *resources, cleanupPending: true}
+		}
+		result.cleaned = true
+	}
+
 	var lastError string
-	switch newSession.Status {
-	case PEERING_STATUS_DISABLED, PEERING_STATUS_DELETED, PEERING_STATUS_TEARDOWN:
-		deleteSession(oldSession)
-		log.Printf("[processChangedSession] Session %s has been deleted due to status change to %d",
-			newSession.UUID, newSession.Status)
-
-	case PEERING_STATUS_QUEUED_FOR_DELETE:
-		deleteSession(oldSession)
-		newSession.Status = PEERING_STATUS_DELETED
-		err := reportNewStatusToCenter(newSession.UUID, PEERING_STATUS_DELETED, "")
-		if err != nil {
-			log.Printf("[processChangedSession] Session %s has been deleted but status update failed: %v",
-				newSession.UUID, err)
-		} else {
-			log.Printf("[processChangedSession] Session %s has been deleted and status updated", newSession.UUID)
-		}
-
-	case PEERING_STATUS_QUEUED_FOR_SETUP:
-		if needsPreCleanup {
-			_ = deleteSession(oldSession)
-		}
-		err := configureSession(newSession)
-		if err != nil {
-			newSession.Status = PEERING_STATUS_PROBLEM
+	switch {
+	case desired.Status == PEERING_STATUS_QUEUED_FOR_DELETE:
+		result.local.Status = PEERING_STATUS_DELETED
+	case validationErr != nil:
+		result.local.Status = PEERING_STATUS_TEARDOWN
+		lastError = fmt.Sprintf("invalid configuration: %s", validationErr)
+	case active:
+		result.cleaned = false
+		result.local.Status = PEERING_STATUS_ENABLED
+		if err := configure(&desired); err != nil {
+			result.local.Status = PEERING_STATUS_PROBLEM
 			lastError = err.Error()
-			log.Printf("[processChangedSession] Failed to reconfigure session %s: %v", newSession.UUID, err)
-		} else {
-			newSession.Status = PEERING_STATUS_ENABLED
-			lastError = ""
-			log.Printf("[processChangedSession] Session %s is enabled and has been set up", newSession.UUID)
-		}
-		err = reportNewStatusToCenter(newSession.UUID, newSession.Status, lastError)
-		if err != nil {
-			log.Printf("[processChangedSession] Session %s status update failed: %v",
-				newSession.UUID, err)
-		}
-
-	case PEERING_STATUS_ENABLED:
-		if needsPreCleanup {
-			_ = deleteSession(oldSession)
-		}
-		err1 := configureSession(newSession)
-		if err1 != nil {
-			newSession.Status = PEERING_STATUS_PROBLEM
-			lastError = err1.Error()
-			err2 := reportNewStatusToCenter(newSession.UUID, newSession.Status, lastError)
-			if err2 != nil {
-				log.Printf("[processChangedSession] Session %s status update failed: %v",
-					newSession.UUID, err2)
-			} else {
-				log.Printf("[processChangedSession] Failed to configure session %s: %v", newSession.UUID, err1)
-			}
-		} else {
-			err2 := reportNewStatusToCenter(newSession.UUID, PEERING_STATUS_ENABLED, "")
-			if err2 != nil {
-				log.Printf("[processChangedSession] Session %s status update failed: %v",
-					newSession.UUID, err2)
-			} else {
-				log.Printf("[processChangedSession] Session %s is enabled and has been set up", newSession.UUID)
-			}
-		}
-
-	case PEERING_STATUS_PROBLEM:
-		if needsPreCleanup {
-			_ = deleteSession(oldSession)
-		}
-		err1 := configureSession(newSession)
-		if err1 != nil {
-			lastError = err1.Error()
-			err2 := reportNewStatusToCenter(newSession.UUID, PEERING_STATUS_PROBLEM, lastError)
-			if err2 != nil {
-				log.Printf("[processChangedSession] Session %s status update failed: %v",
-					newSession.UUID, err2)
-			} else {
-				log.Printf("[processChangedSession] Failed to configure session %s: %v", newSession.UUID, err1)
-			}
-		} else {
-			newSession.Status = PEERING_STATUS_ENABLED
-			err2 := reportNewStatusToCenter(newSession.UUID, newSession.Status, "")
-			if err2 != nil {
-				log.Printf("[processChangedSession] Session %s status update failed: %v",
-					newSession.UUID, err2)
-			} else {
-				log.Printf("[processChangedSession] Session %s changed from PROBLEM to ENABLED and has been set up", newSession.UUID)
-			}
+			log.Printf("[SyncSessions] Configuring %s failed: %v", desired.UUID, err)
 		}
 	}
 
-	// Update the session in the new map
-	nextLocal[newSession.UUID] = *newSession
-}
-
-// processDeletedSession handles a session that has been removed from the PeerAPI
-func processDeletedSession(session *BgpSession) {
-	err := deleteSession(session)
-	if err != nil {
-		log.Printf("[SyncSessions] Session %s has been removed from PeerAPI, but failed to remove locally: %v", session.UUID, err)
-		return
+	if active || desired.Status == PEERING_STATUS_QUEUED_FOR_DELETE {
+		result.report = &SessionModifyRequest{
+			Session: desired.UUID, Revision: desired.Revision, ExpectedStatus: desired.Status,
+			Status: result.local.Status, LastError: lastError,
+		}
 	}
-	log.Printf("[SyncSessions] Session %s has been removed from PeerAPI", session.UUID)
+	return result
 }
 
 // mainSessionTask is the main function for session management
@@ -453,43 +331,48 @@ func syncSessions() {
 		return
 	}
 
-	sessionMutex.RLock()
-	log.Printf("[SyncSessions] Syncing %d sessions with local %d sessions", len(remoteSessions), len(localSessions))
-	sessionMutex.RUnlock()
+	sessionReconcileMutex.Lock()
+	defer sessionReconcileMutex.Unlock()
 
-	nextLocal := make(map[string]BgpSession)
-	remoteSessionUUIDs := make(map[string]struct{})
+	log.Printf("[SyncSessions] Syncing %d remote sessions with %d local sessions", len(remoteSessions), len(sessionStates))
+	remoteIDs := make(map[string]bool, len(remoteSessions))
+	for _, session := range remoteSessions {
+		remoteIDs[session.UUID] = true
+	}
 
-	// Process remote sessions
-	for i := range remoteSessions {
-		session := &remoteSessions[i]
-		remoteSessionUUIDs[session.UUID] = struct{}{}
-		sessionMutex.RLock()
-		oldSession, exists := localSessions[session.UUID]
-		sessionMutex.RUnlock()
+	// Keep the resource identity for any teardown that fails, even if the server
+	// has already forgotten that session.
+	for id, previous := range sessionStates {
+		if remoteIDs[id] {
+			continue
+		}
+		if !previous.cleaned {
+			if err := deleteSession(&previous.local); err != nil {
+				log.Printf("[SyncSessions] Cleanup failed for missing session %s (will retry): %v", id, err)
+				previous.cleanupPending = true
+				sessionStates[id] = previous
+				continue
+			}
+		}
+		delete(sessionStates, id)
+	}
 
-		if !exists {
-			// New session
-			processNewSession(session, nextLocal)
-		} else {
-			// Existing session that may have changed
-			processChangedSession(session, &oldSession, nextLocal)
+	nextLocal := make(map[string]BgpSession, len(remoteSessions))
+	for _, session := range remoteSessions {
+		state := reconcileSession(session, sessionStates[session.UUID], configureSession, deleteSession)
+		if state.report != nil {
+			if err := reportNewStatusToCenter(state.report); err != nil {
+				log.Printf("[SyncSessions] Status update failed for %s: %v", session.UUID, err)
+			} else {
+				state.report = nil
+			}
+		}
+		sessionStates[session.UUID] = state
+		if !state.cleanupPending && state.local.Status != PEERING_STATUS_DELETED {
+			nextLocal[session.UUID] = state.local
 		}
 	}
-	// Collect deleted sessions under RLock, then release lock BEFORE running slow ip/BIRD teardown commands
-	var deletedSessions []BgpSession
-	sessionMutex.RLock()
-	for uuid, session := range localSessions {
-		if _, exists := remoteSessionUUIDs[uuid]; !exists {
-			deletedSessions = append(deletedSessions, session)
-		}
-	}
-	sessionMutex.RUnlock()
 
-	for i := range deletedSessions {
-		processDeletedSession(&deletedSessions[i])
-	}
-	// Update local sessions map
 	sessionMutex.Lock()
 	localSessions = nextLocal
 	sessionMutex.Unlock()
@@ -673,19 +556,4 @@ func validateSessionInputs(session *BgpSession) error {
 	}
 
 	return nil
-}
-
-func checkAndValidateSession(session *BgpSession) {
-	// Validate session inputs if not torndown
-	if session.Status != PEERING_STATUS_TEARDOWN {
-		err := validateSessionInputs(session)
-		if err != nil {
-			log.Printf("[SyncSessions] Session %s has invalid configuration, tearing down: %v", session.UUID, err)
-			session.Status = PEERING_STATUS_TEARDOWN
-			err = reportNewStatusToCenter(session.UUID, PEERING_STATUS_TEARDOWN, fmt.Sprintf("invalid configuration: %s", err.Error()))
-			if err != nil {
-				log.Printf("[SyncSessions] Failed to report problem status for session %s: %v", session.UUID, err)
-			}
-		}
-	}
 }

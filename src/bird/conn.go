@@ -70,7 +70,7 @@ func (b *BirdConn) ReadWithStatus(outputBuffer io.Writer) (int, error) {
 				outputBuffer.Write(line[StatusSize+1:])
 			}
 			// Status indicates no more lines could be read
-			if line[0] == byte('0') || line[0] == byte('8') || line[0] == byte('9') {
+			if line[StatusSize] != '-' && (line[0] == '0' || line[0] == '8' || line[0] == '9') {
 				code, _ := strconv.Atoi(string(line[:StatusSize]))
 				return code, nil
 			}
